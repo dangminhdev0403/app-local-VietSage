@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+/camera_settings.json
+/camera_settings.json.*.tmp
+/go2rtc/
+*.exe
+*.pt
+*.db
+*.sqlite3
+/.runtime/
+.env
+.env.*
+/dist/
+/build/

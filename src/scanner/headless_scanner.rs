@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
+use chrono::{SecondsFormat, Utc};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -107,6 +107,7 @@ impl HeadlessScannerEngine {
             guard.submitted_request_id = None;
             guard.reset_epoch += 1;
         }
+        self.state.clear_last_card();
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -230,7 +231,10 @@ impl HeadlessScannerEngine {
                         let mut scan = Map::new();
                         scan.insert("scanId".to_string(), Value::String(Uuid::new_v4().to_string()));
                         scan.insert("scanRequestId".to_string(), Value::String(cmd_id.clone()));
-                        scan.insert("scannedAt".to_string(), Value::String(Utc::now().to_rfc3339()));
+                        scan.insert(
+                            "scannedAt".to_string(),
+                            Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
+                        );
                         scan.insert("complete".to_string(), Value::Bool(false));
                         guard.current_scan = Some(scan);
                     }

@@ -10,7 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Layout, Margin, Rounding, Stroke, TextureHandle, Vec2, ViewportCommand,
+    self, Align, Color32, ColorImage, Layout, Margin, Pos2, Rect, Rounding, Stroke, TextureHandle,
+    TextureOptions, Vec2, ViewportCommand,
 };
 use serde_json::Value;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
@@ -18,15 +19,15 @@ use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use url::Url;
 
 use crate::scanner::account_client::AccountSettings;
-use crate::scanner::hn212_client::READER_STATE_FRESHNESS_S;
-use crate::scanner::receiver_server::{ScannerRuntime, LISTEN_PORT};
+use crate::scanner::hn212_client::{ScannedCardPreview, READER_STATE_FRESHNESS_S};
+use crate::scanner::receiver_server::ScannerRuntime;
 use crate::scanner::workstation_client::is_local_dev_mode;
 use crate::ui::camera_panel::CameraPanel;
 use crate::ui::theme::{
-    action_button, app_icon_rgba, card_frame, configure_fonts_and_style, hairline_divider,
-    load_brand_logo_texture, modal_frame, notice_banner, paint_brand_logo, paint_modal_backdrop,
-    paint_status_dot, rt_bold, rt_regular, rt_semibold, segmented_item, status_pill, toggle_switch,
-    ButtonVariant, StatusTone, AMBER_INK, BG, BORDER, GREEN_INK, INK, MUTED, SUBTLE, SURFACE,
+    action_button, app_icon_rgba, card_frame, configure_fonts_and_style, font_regular,
+    hairline_divider, load_brand_logo_texture, modal_frame, notice_banner, paint_brand_logo,
+    paint_modal_backdrop, rt_bold, rt_regular, rt_semibold, segmented_item, status_pill,
+    toggle_switch, ButtonVariant, StatusTone, BG, BORDER, GREEN_INK, INK, MUTED, SUBTLE, SURFACE,
     SURFACE_SUBTLE,
 };
 
@@ -95,6 +96,10 @@ pub struct StationApp {
     confirm_disconnect: bool,
     exiting: bool,
 
+    last_scanned_card: Option<ScannedCardPreview>,
+    card_photo_texture: Option<TextureHandle>,
+    card_photo_sequence: u64,
+
     last_status_poll: Instant,
     action_tx: Sender<ActionResult>,
     action_rx: Receiver<ActionResult>,
@@ -152,6 +157,9 @@ impl StationApp {
             busy: HashSet::new(),
             confirm_disconnect: false,
             exiting: false,
+            last_scanned_card: None,
+            card_photo_texture: None,
+            card_photo_sequence: 0,
             last_status_poll: Instant::now() - Duration::from_secs(10),
             action_tx,
             action_rx,
@@ -498,6 +506,36 @@ impl StationApp {
         if self.last_status_poll.elapsed() >= Duration::from_millis(1500) {
             self.refresh_scanner_status();
         }
+
+        // Sync latest in-memory scanned CCCD card promptly (every frame check is cheap lock)
+        let latest_card = self.scanner.headless_engine.state.get().last_card;
+        let card_changed = match (&self.last_scanned_card, &latest_card) {
+            (Some(a), Some(b)) => a.sequence != b.sequence,
+            (None, None) => false,
+            _ => true,
+        };
+        if card_changed {
+            self.last_scanned_card = latest_card;
+            if let Some(ref card) = self.last_scanned_card {
+                if self.card_photo_sequence != card.sequence {
+                    self.card_photo_sequence = card.sequence;
+                    self.card_photo_texture = card.photo_jpeg.as_deref().and_then(|bytes| {
+                        let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+                        let (w, h) = img.dimensions();
+                        let color_img =
+                            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+                        Some(ctx.load_texture(
+                            "cccd_card_portrait",
+                            color_img,
+                            TextureOptions::LINEAR,
+                        ))
+                    });
+                }
+            } else {
+                self.card_photo_texture = None;
+                self.card_photo_sequence = 0;
+            }
+        }
     }
 
     fn show_header(&mut self, ctx: &egui::Context) {
@@ -581,90 +619,61 @@ impl StationApp {
     }
 
     fn show_scanner_tab(&mut self, ui: &mut egui::Ui) {
-        // Bottom subtle footer anchoring the workspace (same geometry as Camera tab)
-        egui::TopBottomPanel::bottom("scanner_footer")
-            .show_separator_line(false)
-            .frame(egui::Frame::none().inner_margin(Margin {
-                left: 0.0,
-                right: 0.0,
-                top: 10.0,
-                bottom: 0.0,
-            }))
-            .show_inside(ui, |ui| {
-                egui::Frame::none()
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(14.0, 8.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                            paint_status_dot(
-                                ui.painter(),
-                                dot_rect.center(),
-                                StatusTone::Success,
-                                false,
-                            );
-                            ui.label(rt_regular(
-                                format!("Dịch vụ cục bộ đang chạy tại 127.0.0.1:{LISTEN_PORT}"),
-                                12.5,
-                                MUTED,
-                            ));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(rt_regular(
-                                    "Đóng cửa sổ sẽ thu nhỏ xuống khay hệ thống",
-                                    12.0,
-                                    SUBTLE,
-                                ));
-                            });
-                        });
-                    });
-            });
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none())
-            .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let avail_w = ui.available_width();
-                        let gap = 16.0;
-                        let left_w = ((avail_w - gap) * 0.60).floor().max(420.0);
-                        let right_w = (avail_w - gap - left_w).max(280.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
 
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
+                let gap = 16.0;
+                let content_w = avail_w.clamp(740.0, 1120.0);
+                let side_pad = ((avail_w - content_w) * 0.5).max(0.0);
+                let col_w = ((content_w - gap) * 0.5).floor().max(360.0);
+                let right_w = (content_w - gap - col_w).max(360.0);
+                let col_h = (avail_h - 32.0).clamp(410.0, 480.0);
+                let top_pad = ((avail_h - col_h) * 0.5).max(8.0);
 
-                            // Left column: Connection & devices status list
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(left_w, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    self.show_connection_card(ui, left_w);
-                                },
-                            );
+                ui.add_space(top_pad);
 
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if side_pad > 0.0 {
+                        ui.add_space(side_pad);
+                    }
+
+                    let mut left_actual_h = col_h;
+
+                    // Left column: exact 50% width & base height
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, col_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            left_actual_h = self.show_connection_card(ui, col_w, col_h);
+                        },
+                    );
+
+                    ui.add_space(gap);
+
+                    // Right column: exact 50% width & pixel-exact same total height as Left
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, left_actual_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let pref_h = self.show_preferences_card(ui, right_w);
                             ui.add_space(gap);
-
-                            // Right column: Quick access + preferences + live station summary
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(right_w, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    self.show_preferences_card(ui, right_w);
-                                    ui.add_space(14.0);
-                                    self.show_station_overview_card(ui, right_w);
-                                },
-                            );
-                        });
-                    });
+                            let scanned_h = (left_actual_h - pref_h - gap).max(200.0);
+                            self.show_scanned_card_panel(ui, right_w, scanned_h);
+                        },
+                    );
+                });
             });
     }
 
-    fn show_connection_card(&mut self, ui: &mut egui::Ui, card_w: f32) {
+    fn show_connection_card(&mut self, ui: &mut egui::Ui, card_w: f32, card_h: f32) -> f32 {
         let can_connect = !self.paired
             && !self.pending_connect
             && !self.pending_revocation
@@ -683,13 +692,17 @@ impl StationApp {
         };
 
         let inner_w = (card_w - 44.0).max(260.0);
-        let btn_w = 148.0;
+        let inner_h = (card_h - 44.0).max(320.0);
+        let btn_w = 152.0;
         let info_w = (inner_w - btn_w - 16.0).max(160.0);
 
-        card_frame(22.0).show(ui, |ui| {
+        let resp = card_frame(22.0).show(ui, |ui| {
             ui.set_width(inner_w);
-            ui.set_min_height(332.0);
+            ui.set_min_height(inner_h);
+            let card_top = ui.cursor().top();
             ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+
                 // Card header + subtle host context
                 ui.horizontal(|ui| {
                     ui.label(rt_semibold("Trạng thái kết nối", 16.0, INK));
@@ -702,167 +715,190 @@ impl StationApp {
 
                 ui.add_space(12.0);
                 hairline_divider(ui);
-                ui.add_space(16.0);
+
+                let header_used = (ui.cursor().top() - card_top).max(34.0);
+                let notice_reserve = if self.notice.is_empty() { 0.0 } else { 64.0 };
+                let rows_total_h = (inner_h - header_used - notice_reserve).max(240.0);
+                let row_h = ((rows_total_h - 2.0) / 3.0).floor().max(76.0);
+                let row_info_top_pad = ((row_h - 50.0) * 0.5).max(8.0);
 
                 // Row 1: Trạm VietSage
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(info_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui.label(rt_semibold("Trạm VietSage", 14.0, INK));
-                            status_pill(ui, self.station_tone, &self.station_status_label);
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.paired {
-                            if action_button(
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(inner_w, row_h));
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(info_w, row_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(info_w, row_h));
+                                ui.add_space(row_info_top_pad);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(rt_semibold("Trạm VietSage", 14.5, INK));
+                                status_pill(ui, self.station_tone, &self.station_status_label);
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.paired {
+                                if action_button(
+                                    ui,
+                                    "Ngắt kết nối",
+                                    ButtonVariant::DangerSoft,
+                                    can_disconnect,
+                                    Some(btn_w),
+                                    38.0,
+                                )
+                                .clicked()
+                                {
+                                    self.confirm_disconnect = true;
+                                }
+                            } else if action_button(
                                 ui,
-                                "Ngắt kết nối",
-                                ButtonVariant::DangerSoft,
-                                can_disconnect,
+                                "Kết nối trạm",
+                                ButtonVariant::Primary,
+                                can_connect,
                                 Some(btn_w),
-                                36.0,
+                                38.0,
                             )
                             .clicked()
                             {
-                                self.confirm_disconnect = true;
+                                self.run_action("connect");
                             }
-                        } else if action_button(
-                            ui,
-                            "Kết nối trạm",
-                            ButtonVariant::Primary,
-                            can_connect,
-                            Some(btn_w),
-                            36.0,
-                        )
-                        .clicked()
-                        {
-                            self.run_action("connect");
-                        }
-                    });
-                });
+                        });
+                    },
+                );
 
-                ui.add_space(16.0);
                 hairline_divider(ui);
-                ui.add_space(16.0);
 
                 // Row 2: Đầu đọc CCCD HN-212
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(info_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui.label(rt_semibold("Đầu đọc CCCD HN-212", 14.0, INK));
-                            status_pill(ui, self.reader_tone, &self.reader_status_label);
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(
-                            ui,
-                            "Kiểm tra đầu đọc",
-                            ButtonVariant::Secondary,
-                            !self.busy.contains("reader"),
-                            Some(btn_w),
-                            36.0,
-                        )
-                        .clicked()
-                        {
-                            self.run_action("reader");
-                        }
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(inner_w, row_h));
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(info_w, row_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(info_w, row_h));
+                                ui.add_space(row_info_top_pad);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(rt_semibold("Đầu đọc CCCD HN-212", 14.5, INK));
+                                status_pill(ui, self.reader_tone, &self.reader_status_label);
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(
+                                ui,
+                                "Kiểm tra đầu đọc",
+                                ButtonVariant::Secondary,
+                                !self.busy.contains("reader"),
+                                Some(btn_w),
+                                38.0,
+                            )
+                            .clicked()
+                            {
+                                self.run_action("reader");
+                            }
+                        });
+                    },
+                );
 
-                ui.add_space(16.0);
                 hairline_divider(ui);
-                ui.add_space(16.0);
 
                 // Row 3: Tài khoản VietSage
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(info_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui.label(rt_semibold("Tài khoản VietSage", 14.0, INK));
-                            ui.horizontal(|ui| {
-                                status_pill(ui, self.account_tone, &self.account_status_label);
-                                if let Some(ref email) = self.account_email {
-                                    ui.label(rt_regular(email, 12.5, MUTED));
-                                }
-                            });
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let variant = if self.account_logged_in {
-                            ButtonVariant::DangerSoft
-                        } else {
-                            ButtonVariant::Secondary
-                        };
-                        if action_button(
-                            ui,
-                            account_label,
-                            variant,
-                            !self.busy.contains(account_key),
-                            Some(btn_w),
-                            36.0,
-                        )
-                        .clicked()
-                        {
-                            self.run_action(account_key);
-                        }
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(inner_w, row_h));
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(info_w, row_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(info_w, row_h));
+                                ui.add_space(row_info_top_pad);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(rt_semibold("Tài khoản VietSage", 14.5, INK));
+                                ui.horizontal(|ui| {
+                                    status_pill(ui, self.account_tone, &self.account_status_label);
+                                    if let Some(ref email) = self.account_email {
+                                        ui.label(rt_regular(email, 12.5, MUTED));
+                                    }
+                                });
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let variant = if self.account_logged_in {
+                                ButtonVariant::DangerSoft
+                            } else {
+                                ButtonVariant::Secondary
+                            };
+                            if action_button(
+                                ui,
+                                account_label,
+                                variant,
+                                !self.busy.contains(account_key),
+                                Some(btn_w),
+                                38.0,
+                            )
+                            .clicked()
+                            {
+                                self.run_action(account_key);
+                            }
+                        });
+                    },
+                );
 
                 if !self.notice.is_empty() {
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
                     if notice_banner(ui, self.notice_tone, &self.notice, true) {
                         self.notice.clear();
                     }
                 }
             });
         });
+        resp.response.rect.height()
     }
 
-    fn show_preferences_card(&mut self, ui: &mut egui::Ui, card_w: f32) {
-        let inner_w = (card_w - 40.0).max(220.0);
+    fn show_preferences_card(&mut self, ui: &mut egui::Ui, card_w: f32) -> f32 {
+        let inner_w = (card_w - 44.0).max(260.0);
 
-        card_frame(20.0).show(ui, |ui| {
+        let resp = card_frame(22.0).show(ui, |ui| {
             ui.set_width(inner_w);
             ui.vertical(|ui| {
-                ui.label(rt_semibold("Truy cập VietSage", 15.5, INK));
-                ui.add_space(12.0);
-
-                let open_variant = if self.paired {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                };
-                if action_button(
-                    ui,
-                    "Mở VietSage",
-                    open_variant,
-                    !self.busy.contains("web"),
-                    Some(inner_w),
-                    38.0,
-                )
-                .clicked()
-                {
-                    self.run_action("web");
-                }
-
-                ui.add_space(16.0);
-                hairline_divider(ui);
-                ui.add_space(14.0);
-
-                ui.label(rt_semibold("Tùy chọn trạm", 14.0, INK));
-                ui.add_space(12.0);
-
-                // Toggle row 1
+                // Header + primary quick-open action button
                 ui.horizontal(|ui| {
-                    ui.label(rt_regular("Tự mở VietSage khi vào ca", 13.5, INK));
+                    ui.label(rt_semibold("Truy cập VietSage", 16.0, INK));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let open_variant = if self.paired {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        };
+                        if action_button(
+                            ui,
+                            "Mở VietSage",
+                            open_variant,
+                            !self.busy.contains("web"),
+                            Some(132.0),
+                            36.0,
+                        )
+                        .clicked()
+                        {
+                            self.run_action("web");
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+                hairline_divider(ui);
+                ui.add_space(12.0);
+
+                // Toggle rows
+                ui.horizontal(|ui| {
+                    ui.label(rt_regular("Tự mở VietSage khi vào ca", 13.5, MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if toggle_switch(ui, self.auto_open_enabled, true).clicked() {
                             self.toggle_auto_open();
@@ -871,13 +907,9 @@ impl StationApp {
                 });
 
                 if !self.hide_startup_toggle {
-                    ui.add_space(12.0);
-                    hairline_divider(ui);
-                    ui.add_space(12.0);
-
-                    // Toggle row 2
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(rt_regular("Khởi động cùng Windows", 13.5, INK));
+                        ui.label(rt_regular("Khởi động cùng Windows", 13.5, MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if toggle_switch(ui, self.startup_enabled, true).clicked() {
                                 self.toggle_startup();
@@ -887,64 +919,268 @@ impl StationApp {
                 }
             });
         });
+        resp.response.rect.height()
     }
 
-    fn show_station_overview_card(&mut self, ui: &mut egui::Ui, card_w: f32) {
-        let inner_w = (card_w - 40.0).max(220.0);
-        let live_cams = self.camera_panel.live_camera_count();
-        let total_cams = self.camera_panel.total_camera_count();
-        let pending_events = self.camera_panel.outbox_pending_count();
+    fn show_scanned_card_panel(&mut self, ui: &mut egui::Ui, card_w: f32, card_h: f32) {
+        let inner_w = (card_w - 44.0).max(260.0);
+        let inner_h = (card_h - 44.0).max(196.0);
+        let card = self.last_scanned_card.clone();
+        let mut clear_requested = false;
 
-        card_frame(20.0).show(ui, |ui| {
+        card_frame(22.0).show(ui, |ui| {
             ui.set_width(inner_w);
+            ui.set_min_height(inner_h);
+            let card_top = ui.cursor().top();
             ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // Header: Title + status pill + Clear button
                 ui.horizontal(|ui| {
-                    ui.label(rt_semibold("Camera & Sự kiện", 15.0, INK));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(
-                            ui,
-                            "Mở Camera",
-                            ButtonVariant::Secondary,
-                            true,
-                            Some(98.0),
-                            28.0,
-                        )
-                        .clicked()
-                        {
-                            self.active_tab = StationTab::Camera;
-                        }
-                    });
-                });
-
-                ui.add_space(12.0);
-                hairline_divider(ui);
-                ui.add_space(12.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(rt_regular("Camera đang hoạt động", 13.0, MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cam_color = if live_cams > 0 { GREEN_INK } else { INK };
-                        ui.label(rt_semibold(format!("{live_cams} / {total_cams}"), 13.5, cam_color));
-                    });
-                });
-
-                ui.add_space(10.0);
-                hairline_divider(ui);
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(rt_regular("Hàng đợi sự kiện gửi", 13.0, MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (lbl, color) = match pending_events {
-                            Some(0) => ("0".to_string(), GREEN_INK),
-                            Some(n) => (format!("{n} chờ gửi"), AMBER_INK),
-                            None => ("—".to_string(), SUBTLE),
+                    ui.label(rt_semibold("Thông tin quét CCCD", 16.0, INK));
+                    ui.add_space(8.0);
+                    if let Some(ref c) = card {
+                        let pill_text = if c.scanned_at_label.is_empty() {
+                            "Đã quét".to_string()
+                        } else {
+                            format!("Đã quét · {}", c.scanned_at_label)
                         };
-                        ui.label(rt_semibold(lbl, 13.5, color));
-                    });
+                        status_pill(ui, StatusTone::Success, &pill_text);
+                    } else {
+                        status_pill(ui, StatusTone::Neutral, "Chờ quét thẻ");
+                    }
+
+                    if card.is_some() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(
+                                ui,
+                                "Xóa",
+                                ButtonVariant::Secondary,
+                                true,
+                                Some(62.0),
+                                28.0,
+                            )
+                            .clicked()
+                            {
+                                clear_requested = true;
+                            }
+                        });
+                    }
                 });
+
+                ui.add_space(12.0);
+                hairline_divider(ui);
+
+                let header_used = (ui.cursor().top() - card_top).max(38.0);
+                let body_h = (inner_h - header_used).max(130.0);
+
+                let Some(ref c) = card else {
+                    let empty_h_id = ui.id().with("scanned_empty_h");
+                    let prev_empty_h = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f32>(empty_h_id))
+                        .unwrap_or(88.0);
+                    let empty_top_pad = ((body_h - prev_empty_h) * 0.5).max(12.0);
+                    ui.add_space(empty_top_pad);
+
+                    let box_resp = egui::Frame::none()
+                        .fill(SURFACE_SUBTLE)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(20.0, 26.0))
+                        .show(ui, |ui| {
+                            ui.set_width((inner_w - 40.0).max(180.0));
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(rt_semibold("Chưa có dữ liệu quét", 14.5, INK));
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Đặt thẻ CCCD lên đầu đọc HN-212 để tự điền thông tin.",
+                                    )
+                                    .font(font_regular(13.0))
+                                    .color(MUTED),
+                                );
+                            });
+                        });
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(empty_h_id, box_resp.response.rect.height()));
+                    return;
+                };
+
+                // Vertically centered portrait + metadata readout inside the remaining card height
+                let photo_w = 84.0;
+                let photo_h = 108.0;
+                let info_gap = 18.0;
+                let info_w = (inner_w - photo_w - info_gap).max(220.0);
+
+                let body_h_id = ui.id().with("scanned_body_h");
+                let prev_body_h = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<f32>(body_h_id))
+                    .unwrap_or(photo_h);
+                let body_top_pad = ((body_h - prev_body_h) * 0.5).max(14.0);
+                ui.add_space(body_top_pad);
+
+                let content_resp = ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+
+                    // Portrait thumbnail
+                    let (photo_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(photo_w, photo_h), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect(
+                        photo_rect,
+                        Rounding::same(10.0),
+                        SURFACE_SUBTLE,
+                        Stroke::new(1.0_f32, BORDER),
+                    );
+                    if let Some(ref tex) = self.card_photo_texture {
+                        painter.image(
+                            tex.id(),
+                            photo_rect.shrink(1.5),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        let center = photo_rect.center();
+                        let icon_col = Color32::from_rgb(0xB4, 0xC4, 0xBE);
+                        painter.circle_filled(Pos2::new(center.x, center.y - 14.0), 13.0, icon_col);
+                        painter.rect_filled(
+                            Rect::from_center_size(
+                                Pos2::new(center.x, center.y + 16.0),
+                                Vec2::new(40.0, 22.0),
+                            ),
+                            Rounding {
+                                nw: 12.0,
+                                ne: 12.0,
+                                sw: 3.0,
+                                se: 3.0,
+                            },
+                            icon_col,
+                        );
+                    }
+
+                    ui.add_space(info_gap);
+
+                    // Right side: all fields aligned alongside the portrait
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(info_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_min_width(info_w);
+                            ui.set_max_width(info_w);
+
+                            // Row 1: Họ và tên | Số CCCD on the same row
+                            let row1_gap = 12.0;
+                            let name_w = ((info_w - row1_gap) * 0.56).floor().max(120.0);
+                            let id_w = (info_w - row1_gap - name_w).max(100.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                paint_card_field_sized(
+                                    ui,
+                                    name_w,
+                                    "Họ và tên",
+                                    &c.person_name,
+                                    15.5,
+                                    INK,
+                                    true,
+                                );
+                                ui.add_space(row1_gap);
+                                paint_card_field_sized(
+                                    ui,
+                                    id_w,
+                                    "Số CCCD",
+                                    &c.id_code,
+                                    15.0,
+                                    GREEN_INK,
+                                    false,
+                                );
+                            });
+
+                            ui.add_space(12.0);
+                            hairline_divider(ui);
+                            ui.add_space(12.0);
+
+                            // Row 2: Metadata cells evenly spread across the full width
+                            let expiry_or_issue = match (
+                                c.expiry_date.is_empty(),
+                                c.issue_date.is_empty(),
+                            ) {
+                                (false, _) => ("Hết hạn", c.expiry_date.as_str()),
+                                (true, false) => ("Ngày cấp", c.issue_date.as_str()),
+                                (true, true) => ("Hết hạn", "—"),
+                            };
+                            let meta_items: [(&str, &str); 4] = [
+                                (
+                                    "Ngày sinh",
+                                    if c.date_of_birth.is_empty() {
+                                        "—"
+                                    } else {
+                                        c.date_of_birth.as_str()
+                                    },
+                                ),
+                                (
+                                    "Giới tính",
+                                    if c.gender.is_empty() {
+                                        "—"
+                                    } else {
+                                        c.gender.as_str()
+                                    },
+                                ),
+                                (
+                                    "Quốc tịch",
+                                    if c.nationality.is_empty() {
+                                        "—"
+                                    } else {
+                                        c.nationality.as_str()
+                                    },
+                                ),
+                                expiry_or_issue,
+                            ];
+
+                            let cell_gap = 8.0;
+                            let cell_w = ((info_w - cell_gap * 3.0) / 4.0).floor().max(56.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (idx, (lbl, val)) in meta_items.iter().enumerate() {
+                                    if idx > 0 {
+                                        ui.add_space(cell_gap);
+                                    }
+                                    let col = if *val == "—" { SUBTLE } else { INK };
+                                    paint_card_field_sized(ui, cell_w, lbl, val, 13.0, col, false);
+                                }
+                            });
+
+                            // Row 3: Show residence address or chip verification ONLY when present
+                            if !c.residence_place.is_empty() {
+                                ui.add_space(12.0);
+                                paint_card_field_sized(
+                                    ui,
+                                    info_w,
+                                    "Nơi thường trú",
+                                    &c.residence_place,
+                                    13.0,
+                                    INK,
+                                    false,
+                                );
+                            }
+                            if c.chip_authenticated == Some(true) {
+                                ui.add_space(8.0);
+                                status_pill(ui, StatusTone::Success, "Xác thực chip hợp lệ");
+                            }
+                        },
+                    );
+                });
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(body_h_id, content_resp.response.rect.height()));
             });
         });
+
+        if clear_requested {
+            self.scanner.headless_engine.state.clear_last_card();
+            self.last_scanned_card = None;
+            self.card_photo_texture = None;
+            self.card_photo_sequence = 0;
+        }
     }
 
     fn show_disconnect_modal(&mut self, ctx: &egui::Context) {
@@ -1052,6 +1288,33 @@ impl eframe::App for StationApp {
         self.camera_panel.shutdown();
         self.scanner.stop();
     }
+}
+
+fn paint_card_field_sized(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    value: &str,
+    value_size: f32,
+    value_color: Color32,
+    bold: bool,
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 0.0),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(rt_regular(label, 12.0, SUBTLE));
+            let text = if bold {
+                rt_bold(value, value_size, value_color)
+            } else {
+                rt_semibold(value, value_size, value_color)
+            };
+            ui.add(egui::Label::new(text).wrap());
+        },
+    );
 }
 
 fn create_tray(

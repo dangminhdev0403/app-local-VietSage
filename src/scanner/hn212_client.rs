@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use chrono::Local;
 use rand::RngCore;
 use serde_json::Value;
 use sha1::Sha1;
@@ -31,6 +32,24 @@ fn now_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Strictly in-memory preview of the most recently tapped CCCD card (never written to disk/logs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScannedCardPreview {
+    pub sequence: u64,
+    pub id_code: String,
+    pub person_name: String,
+    pub date_of_birth: String,
+    pub gender: String,
+    pub nationality: String,
+    pub residence_place: String,
+    pub issue_date: String,
+    pub expiry_date: String,
+    pub chip_authenticated: Option<bool>,
+    pub sod_verified: Option<bool>,
+    pub photo_jpeg: Option<Vec<u8>>,
+    pub scanned_at_label: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ReaderSnapshot {
     pub online: bool,
@@ -38,6 +57,33 @@ pub struct ReaderSnapshot {
     pub last_seen: Option<f64>,
     pub error: Option<String>,
     pub last_card_read_at: Option<f64>,
+    pub last_card: Option<ScannedCardPreview>,
+}
+
+fn json_trimmed_str(map: &serde_json::Map<String, Value>, key: &str) -> String {
+    map.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn json_flag_bool(obj: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
+    obj.get(key)
+        .map(|val| val == &Value::Bool(true) || val.as_i64() == Some(1))
+}
+
+fn decode_photo_base64(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let b64 = match trimmed.find("base64,") {
+        Some(idx) => &trimmed[idx + 7..],
+        None => trimmed,
+    };
+    let clean: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    STANDARD.decode(clean.as_bytes()).ok()
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +126,12 @@ impl LocalState {
         self.inner.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    pub fn clear_last_card(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_card = None;
+        }
+    }
+
     pub fn update_reader_message(&self, message: &Value) {
         let Some(obj) = message.as_object() else {
             return;
@@ -89,21 +141,63 @@ impl LocalState {
             Some(Value::Number(n)) => n.to_string(),
             _ => String::new(),
         };
+        let chip_auth = json_flag_bool(obj, "ChipAuthen");
+        let sod_ok = json_flag_bool(obj, "VerifySOD");
+
         if msg_id == "2" {
-            if let Some(data) = obj.get("data").and_then(|d| d.as_object()) {
-                let has_id = data
-                    .get("idCode")
-                    .and_then(|v| v.as_str())
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false);
-                let has_name = data
-                    .get("personName")
-                    .and_then(|v| v.as_str())
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false);
-                if has_id && has_name {
+            if let Some(data) = obj.get("data").and_then(Value::as_object) {
+                let id_code = json_trimmed_str(data, "idCode");
+                let person_name = json_trimmed_str(data, "personName");
+                if !id_code.is_empty() && !person_name.is_empty() {
                     if let Ok(mut guard) = self.inner.lock() {
                         guard.last_card_read_at = Some(now_unix_secs());
+                        let next_seq = guard
+                            .last_card
+                            .as_ref()
+                            .map_or(1, |prev| prev.sequence.saturating_add(1));
+                        let prev_photo = guard
+                            .last_card
+                            .as_ref()
+                            .filter(|prev| prev.id_code == id_code)
+                            .and_then(|prev| prev.photo_jpeg.clone());
+                        guard.last_card = Some(ScannedCardPreview {
+                            sequence: next_seq,
+                            id_code,
+                            person_name,
+                            date_of_birth: json_trimmed_str(data, "dateOfBirth"),
+                            gender: json_trimmed_str(data, "gender"),
+                            nationality: json_trimmed_str(data, "nationality"),
+                            residence_place: json_trimmed_str(data, "residencePlace"),
+                            issue_date: json_trimmed_str(data, "issueDate"),
+                            expiry_date: json_trimmed_str(data, "expiryDate"),
+                            chip_authenticated: chip_auth,
+                            sod_verified: sod_ok,
+                            photo_jpeg: prev_photo,
+                            scanned_at_label: Local::now().format("%H:%M:%S").to_string(),
+                        });
+                    }
+                }
+            }
+        } else if msg_id == "4" {
+            if let Some(data) = obj.get("data").and_then(Value::as_object) {
+                let raw_b64 = data
+                    .get("img_data")
+                    .or_else(|| data.get("dg2"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let photo = decode_photo_base64(raw_b64);
+                if let Ok(mut guard) = self.inner.lock()
+                    && let Some(ref mut card) = guard.last_card
+                {
+                    if let Some(bytes) = photo {
+                        card.photo_jpeg = Some(bytes);
+                        card.sequence = card.sequence.saturating_add(1);
+                    }
+                    if chip_auth.is_some() {
+                        card.chip_authenticated = chip_auth;
+                    }
+                    if sod_ok.is_some() {
+                        card.sod_verified = sod_ok;
                     }
                 }
             }

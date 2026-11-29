@@ -221,6 +221,19 @@ fn iso_date(value: Option<&str>) -> Option<String> {
     None
 }
 
+fn iso_utc_z(value: Option<&str>) -> String {
+    let raw = value.unwrap_or("").trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return dt
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    }
+    raw.to_string()
+}
+
 fn encode_portrait(photo_data_url: Option<&str>) -> Option<Value> {
     let data = photo_data_url?.trim();
     if data.is_empty() {
@@ -239,16 +252,17 @@ fn encode_portrait(photo_data_url: Option<&str>) -> Option<Value> {
     } else {
         ("image/jpeg", data)
     };
-    if raw_b64.is_empty() {
+    let clean_b64: String = raw_b64.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean_b64.is_empty() {
         return None;
     }
-    let decoded = STANDARD.decode(raw_b64).ok()?;
+    let decoded = STANDARD.decode(clean_b64.as_bytes()).ok()?;
     if decoded.len() > 512 * 1024 {
         return None;
     }
     Some(json!({
         "mimeType": mime_type,
-        "base64": raw_b64,
+        "base64": STANDARD.encode(&decoded),
     }))
 }
 
@@ -333,7 +347,7 @@ pub fn build_intake_payload(profile: &Map<String, Value>) -> Value {
     payload.insert("transferId".to_string(), Value::String(str_field("scanId")));
     payload.insert(
         "capturedAt".to_string(),
-        Value::String(str_field("scannedAt")),
+        Value::String(iso_utc_z(profile.get("scannedAt").and_then(Value::as_str))),
     );
     payload.insert("guest".to_string(), Value::Object(guest));
     if !verification.is_empty() {

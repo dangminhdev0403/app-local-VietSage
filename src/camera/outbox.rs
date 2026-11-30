@@ -28,6 +28,7 @@ pub struct CameraEvent {
     pub occurred_at: DateTime<Utc>,
     pub delta: i64,
     pub snapshot_path: Option<String>,
+    pub direction: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +40,8 @@ pub struct CameraEventPayload {
     pub event_type: String,
     pub occurred_at: String,
     pub delta: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
 }
 
 impl CameraEvent {
@@ -49,6 +52,7 @@ impl CameraEvent {
             event_type: "appearance".to_string(),
             occurred_at: utc_timestamp(self.occurred_at),
             delta: self.delta,
+            direction: self.direction.clone(),
         }
     }
 }
@@ -84,11 +88,23 @@ impl CameraOutbox {
                 snapshot_path TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at TEXT NOT NULL,
-                delivered_at TEXT
+                delivered_at TEXT,
+                direction TEXT
             );
             CREATE INDEX IF NOT EXISTS camera_outbox_due
             ON camera_outbox (next_attempt_at, occurred_at, event_id)
             WHERE delivered_at IS NULL;
+            CREATE TABLE IF NOT EXISTS daily_camera_captures (
+                hotel_id TEXT NOT NULL,
+                scope_key TEXT NOT NULL,
+                local_date TEXT NOT NULL,
+                camera_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (hotel_id, scope_key, local_date)
+            );
+            CREATE INDEX IF NOT EXISTS idx_daily_camera_captures_date
+            ON daily_camera_captures (local_date);
             ",
         )
         .map_err(|e| format!("Không khởi tạo được bảng camera_outbox: {e}"))?;
@@ -115,6 +131,19 @@ impl CameraOutbox {
             )
             .map_err(|e| format!("Không cập nhật được cột hotel_id cho camera_outbox: {e}"))?;
         }
+        if !cols.iter().any(|c| c == "direction") {
+            conn.execute(
+                "ALTER TABLE camera_outbox ADD COLUMN direction TEXT",
+                [],
+            )
+            .map_err(|e| format!("Không cập nhật được cột direction cho camera_outbox: {e}"))?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS camera_outbox_due_hotel
+             ON camera_outbox (hotel_id, next_attempt_at, occurred_at, event_id)
+             WHERE delivered_at IS NULL",
+        )
+        .map_err(|e| format!("Không tạo được chỉ mục hàng đợi camera: {e}"))?;
         Ok(())
     }
 
@@ -141,7 +170,7 @@ impl CameraOutbox {
         event_id: Option<&str>,
         snapshot_path: Option<&str>,
     ) -> Result<CameraEvent, String> {
-        self.enqueue_for_hotel("", camera_id, delta, occurred_at, event_id, snapshot_path)
+        self.enqueue_directional_for_hotel("", camera_id, delta, occurred_at, event_id, snapshot_path, None)
     }
 
     pub fn enqueue_for_hotel(
@@ -152,6 +181,20 @@ impl CameraOutbox {
         occurred_at: DateTime<Utc>,
         event_id: Option<&str>,
         snapshot_path: Option<&str>,
+    ) -> Result<CameraEvent, String> {
+        self.enqueue_directional_for_hotel(hotel_id, camera_id, delta, occurred_at, event_id, snapshot_path, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_directional_for_hotel(
+        &self,
+        hotel_id: &str,
+        camera_id: &str,
+        delta: i64,
+        occurred_at: DateTime<Utc>,
+        event_id: Option<&str>,
+        snapshot_path: Option<&str>,
+        direction: Option<&str>,
     ) -> Result<CameraEvent, String> {
         if camera_id.trim().is_empty() {
             return Err("A camera profile ID is required".to_string());
@@ -168,27 +211,29 @@ impl CameraOutbox {
         let occurred_str = utc_timestamp(occurred_at);
         let occurred_parsed = parse_utc(&occurred_str)?;
         let snapshot = snapshot_path.map(|s| s.to_string());
+        let dir = direction.map(|d| d.to_string());
         let event = CameraEvent {
             event_id: key.clone(),
             camera_id: camera_id.to_string(),
             occurred_at: occurred_parsed,
             delta,
             snapshot_path: snapshot.clone(),
+            direction: dir.clone(),
         };
 
         let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
         conn.execute(
             "INSERT INTO camera_outbox (
-                event_id, hotel_id, camera_id, occurred_at, delta, snapshot_path, next_attempt_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                event_id, hotel_id, camera_id, occurred_at, delta, snapshot_path, next_attempt_at, direction
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ON CONFLICT (event_id) DO NOTHING",
-            params![key, hotel_id, camera_id, occurred_str, delta, snapshot, occurred_str],
+            params![key, hotel_id, camera_id, occurred_str, delta, snapshot, occurred_str, dir],
         )
         .map_err(|e| format!("Outbox insert failed: {e}"))?;
 
         let existing: CameraEvent = conn
             .query_row(
-                "SELECT event_id, camera_id, occurred_at, delta, snapshot_path
+                "SELECT event_id, camera_id, occurred_at, delta, snapshot_path, direction
                  FROM camera_outbox WHERE event_id = ?1",
                 params![key],
                 |row| {
@@ -199,6 +244,7 @@ impl CameraOutbox {
                         occurred_at: parse_utc(&occ).unwrap_or(occurred_parsed),
                         delta: row.get(3)?,
                         snapshot_path: row.get(4)?,
+                        direction: row.get(5)?,
                     })
                 },
             )
@@ -210,6 +256,160 @@ impl CameraOutbox {
         Ok(event)
     }
 
+    pub fn has_daily_capture(
+        &self,
+        hotel_id: &str,
+        scope_key: &str,
+        camera_id: &str,
+        local_date: &str,
+    ) -> Result<bool, String> {
+        let fallback_scope = format!("camera:{camera_id}");
+        let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM daily_camera_captures
+                 WHERE hotel_id = ?1 AND local_date = ?2
+                   AND (scope_key = ?3 OR scope_key = ?4)
+                 LIMIT 1",
+                params![hotel_id, local_date, scope_key, fallback_scope],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Daily capture check failed: {e}"))?;
+        Ok(found.is_some())
+    }
+
+    pub fn mark_daily_capture_recorded(
+        &self,
+        hotel_id: &str,
+        scope_key: &str,
+        local_date: &str,
+        camera_id: &str,
+        event_id: &str,
+        recorded_at: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO daily_camera_captures (
+                    hotel_id, scope_key, local_date, camera_id, event_id, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    hotel_id,
+                    scope_key,
+                    local_date,
+                    camera_id,
+                    event_id,
+                    utc_timestamp(recorded_at)
+                ],
+            )
+            .map_err(|e| format!("Daily capture mark failed: {e}"))?;
+        Ok(changed == 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_daily_unique_for_hotel(
+        &self,
+        hotel_id: &str,
+        camera_id: &str,
+        scope_key: &str,
+        local_date: &str,
+        delta: i64,
+        occurred_at: DateTime<Utc>,
+        event_id: Option<&str>,
+        snapshot_path: Option<&str>,
+        direction: Option<&str>,
+    ) -> Result<Option<CameraEvent>, String> {
+        if camera_id.trim().is_empty() {
+            return Err("A camera profile ID is required".to_string());
+        }
+        if scope_key.trim().is_empty() || local_date.trim().is_empty() {
+            return Err("Daily dedup scope and date are required".to_string());
+        }
+        if delta < 1 {
+            return Err("Appearance delta must be a positive integer".to_string());
+        }
+        let key = match event_id {
+            Some(id) => Uuid::parse_str(id)
+                .map_err(|_| "Invalid event UUID".to_string())?
+                .to_string(),
+            None => Uuid::new_v4().to_string(),
+        };
+        let occurred_str = utc_timestamp(occurred_at);
+        let occurred_parsed = parse_utc(&occurred_str)?;
+        let snapshot = snapshot_path.map(|s| s.to_string());
+        let dir = direction.map(|d| d.to_string());
+        let fallback_scope = format!("camera:{camera_id}");
+
+        let mut conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Outbox daily tx failed: {e}"))?;
+
+        let already_recorded: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM daily_camera_captures
+                 WHERE hotel_id = ?1 AND local_date = ?2
+                   AND (scope_key = ?3 OR scope_key = ?4)
+                 LIMIT 1",
+                params![hotel_id, local_date, scope_key, fallback_scope],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Daily capture lookup failed: {e}"))?;
+
+        if already_recorded.is_some() {
+            tx.commit()
+                .map_err(|e| format!("Outbox daily tx commit failed: {e}"))?;
+            return Ok(None);
+        }
+
+        let claimed = tx
+            .execute(
+                "INSERT OR IGNORE INTO daily_camera_captures (
+                    hotel_id, scope_key, local_date, camera_id, event_id, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![hotel_id, scope_key, local_date, camera_id, key, occurred_str],
+            )
+            .map_err(|e| format!("Daily capture insert failed: {e}"))?;
+
+        if claimed == 0 {
+            tx.commit()
+                .map_err(|e| format!("Outbox daily tx commit failed: {e}"))?;
+            return Ok(None);
+        }
+
+        tx.execute(
+            "INSERT INTO camera_outbox (
+                event_id, hotel_id, camera_id, occurred_at, delta, snapshot_path, next_attempt_at, direction
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT (event_id) DO NOTHING",
+            params![key, hotel_id, camera_id, occurred_str, delta, snapshot, occurred_str, dir],
+        )
+        .map_err(|e| format!("Outbox insert failed: {e}"))?;
+
+        // Prune stale daily dedup markers older than 35 days to keep SQLite compact
+        let cutoff = (occurred_at - Duration::days(35))
+            .format("%Y-%m-%d")
+            .to_string();
+        let _ = tx.execute(
+            "DELETE FROM daily_camera_captures WHERE local_date < ?1",
+            params![cutoff],
+        );
+
+        tx.commit()
+            .map_err(|e| format!("Outbox daily tx commit failed: {e}"))?;
+
+        Ok(Some(CameraEvent {
+            event_id: key,
+            camera_id: camera_id.to_string(),
+            occurred_at: occurred_parsed,
+            delta,
+            snapshot_path: snapshot,
+            direction: dir,
+        }))
+    }
+
     pub fn due(&self, now: DateTime<Utc>, limit: i64) -> Result<Vec<PendingCameraEvent>, String> {
         if limit < 1 {
             return Err("Limit must be a positive integer".to_string());
@@ -217,7 +417,7 @@ impl CameraOutbox {
         let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT event_id, camera_id, occurred_at, delta, snapshot_path, attempts, next_attempt_at
+                "SELECT event_id, camera_id, occurred_at, delta, snapshot_path, attempts, next_attempt_at, direction
                  FROM camera_outbox
                  WHERE delivered_at IS NULL AND next_attempt_at <= ?1
                  ORDER BY next_attempt_at, occurred_at, event_id
@@ -235,6 +435,52 @@ impl CameraOutbox {
                         occurred_at: parse_utc(&occ).unwrap_or(now),
                         delta: row.get(3)?,
                         snapshot_path: row.get(4)?,
+                        direction: row.get(7)?,
+                    },
+                    attempts: row.get(5)?,
+                    next_attempt_at: parse_utc(&next_str).unwrap_or(now),
+                })
+            })
+            .map_err(|e| format!("Outbox due read failed: {e}"))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("Outbox row error: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn due_for_hotel(
+        &self,
+        hotel_id: &str,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<PendingCameraEvent>, String> {
+        if limit < 1 {
+            return Err("Limit must be a positive integer".to_string());
+        }
+        let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_id, camera_id, occurred_at, delta, snapshot_path, attempts, next_attempt_at, direction
+                 FROM camera_outbox
+                 WHERE delivered_at IS NULL AND next_attempt_at <= ?1 AND hotel_id = ?2
+                 ORDER BY next_attempt_at, occurred_at, event_id
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("Outbox due query failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![utc_timestamp(now), hotel_id, limit], |row| {
+                let occ: String = row.get(2)?;
+                let next_str: String = row.get(6)?;
+                Ok(PendingCameraEvent {
+                    event: CameraEvent {
+                        event_id: row.get(0)?,
+                        camera_id: row.get(1)?,
+                        occurred_at: parse_utc(&occ).unwrap_or(now),
+                        delta: row.get(3)?,
+                        snapshot_path: row.get(4)?,
+                        direction: row.get(7)?,
                     },
                     attempts: row.get(5)?,
                     next_attempt_at: parse_utc(&next_str).unwrap_or(now),
@@ -308,5 +554,31 @@ impl CameraOutbox {
             )
             .map_err(|e| format!("Outbox ack failed: {e}"))?;
         Ok(changed == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_existing_outbox_without_hotel_column() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("legacy.db");
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE camera_outbox (
+                event_id TEXT PRIMARY KEY,
+                camera_id TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                delta INTEGER NOT NULL,
+                snapshot_path TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                delivered_at TEXT
+             );",
+        ).unwrap();
+
+        let outbox = CameraOutbox::new(path).unwrap();
+        assert!(outbox.due_for_hotel("hotel-a", Utc::now(), 10).unwrap().is_empty());
     }
 }

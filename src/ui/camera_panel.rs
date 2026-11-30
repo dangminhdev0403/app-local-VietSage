@@ -1,6 +1,6 @@
 //! In-place egui Camera workspace embedded inside StationWindow.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -16,13 +16,20 @@ use eframe::egui::{
 use uuid::Uuid;
 
 use crate::camera::capture::probe_rtsp;
-use crate::camera::geometry::{app_root_dir, foot, Zone, HEIGHT, WIDTH};
-use crate::camera::outbox::CameraOutbox;
-use crate::camera::profiles::{
-    load_profiles, save_profiles, validate_rtsp_url, CameraProfile,
+use crate::camera::geometry::{app_root_dir, foot, CountingLine, Zone, HEIGHT, WIDTH};
+use crate::camera::inventory::{
+    CameraInventoryItem, CameraInventorySnapshot, CameraInventoryStatus, CameraInventoryTracker,
 };
-use crate::camera::relay::{register_stream, remove_stream, stream_name};
+use crate::camera::outbox::CameraOutbox;
+use crate::camera::photos::{PhotoContextStore, PhotoWriter};
+use crate::camera::profiles::{
+    load_profiles, save_profiles, validate_rtsp_url, CameraProfile, CountingMode,
+};
+use crate::camera::relay::{
+    register_push_stream, register_stream, remove_stream, stream_name, wait_for_relay_ready,
+};
 use crate::camera::runtime::{CameraRuntime, CameraState};
+use chrono::Utc;
 use crate::ui::theme::{
     action_button, card_frame, confirm_modal, count_badge, font_regular, font_semibold,
     hairline_divider, modal_frame, notice_banner, paint_modal_backdrop, paint_status_dot,
@@ -71,6 +78,10 @@ enum BgMessage {
         camera_id: String,
         result: Result<String, String>,
     },
+    PushStarted {
+        camera_id: String,
+        mode: String,
+    },
     ProbeFinished {
         stream_value: String,
         message: String,
@@ -97,6 +108,17 @@ struct ProfileDialogState {
     confirm_delete: bool,
     notice: String,
     notice_tone: StatusTone,
+    photo_capture_enabled: bool,
+    counting_mode: CountingMode,
+    counting_line: Option<CountingLine>,
+}
+
+pub const CAMERA_RETRY_DELAYS_SECONDS: &[u64] = &[1, 2, 4, 8, 16, 30];
+
+#[derive(Debug, Clone)]
+struct CameraRetryState {
+    attempts: u32,
+    next_attempt_at: Instant,
 }
 
 enum ConfirmAction {
@@ -107,12 +129,20 @@ enum ConfirmAction {
 pub struct CameraPanel {
     settings_path: PathBuf,
     outbox: Option<Arc<CameraOutbox>>,
+    inventory_tracker: Option<Arc<CameraInventoryTracker>>,
     config_error: bool,
     profile_order: Vec<String>,
     profiles: HashMap<String, CameraProfile>,
     cameras: HashMap<String, CameraRuntime>,
+    retries: HashMap<String, CameraRetryState>,
+    auto_started: bool,
+    monitor_enabled: bool,
+    hotel_id: Option<String>,
+    workstation_id: Option<String>,
+    photo_context_store: Option<Arc<PhotoContextStore>>,
+    photo_writer: Option<Arc<PhotoWriter>>,
     selected_id: Option<String>,
-    pending_rtsp: HashSet<String>,
+    pending_rtsp: HashMap<String, bool>,
     relay_proc: Option<Child>,
 
     editing_region: bool,
@@ -137,7 +167,11 @@ pub struct CameraPanel {
 
 impl CameraPanel {
     #[must_use]
-    pub fn new(settings_path: PathBuf, outbox: Option<Arc<CameraOutbox>>) -> Self {
+    pub fn new(
+        settings_path: PathBuf,
+        outbox: Option<Arc<CameraOutbox>>,
+        inventory_tracker: Option<Arc<CameraInventoryTracker>>,
+    ) -> Self {
         let (bg_tx, bg_rx) = mpsc::channel();
         let mut config_error = false;
         let loaded = match load_profiles(&settings_path) {
@@ -154,7 +188,12 @@ impl CameraPanel {
         for p in loaded {
             let id = p.id.clone();
             profile_order.push(id.clone());
-            cameras.insert(id.clone(), CameraRuntime::new(id.clone(), outbox.clone()));
+            let mut cam = CameraRuntime::new(id.clone(), outbox.clone());
+            cam.counting_mode = p.counting_mode;
+            cam.counting_line = p.counting_line;
+            cam.photo_capture_enabled = p.photo_capture_enabled;
+            cam.camera_name = p.name.clone();
+            cameras.insert(id.clone(), cam);
             profiles.insert(id, p);
         }
 
@@ -162,12 +201,20 @@ impl CameraPanel {
         let mut panel = Self {
             settings_path,
             outbox,
+            inventory_tracker,
             config_error,
             profile_order,
             profiles,
             cameras,
+            retries: HashMap::new(),
+            auto_started: false,
+            monitor_enabled: false,
+            hotel_id: None,
+            workstation_id: None,
+            photo_context_store: None,
+            photo_writer: None,
             selected_id: first,
-            pending_rtsp: HashSet::new(),
+            pending_rtsp: HashMap::new(),
             relay_proc: None,
             editing_region: false,
             draft_region: None,
@@ -186,6 +233,7 @@ impl CameraPanel {
         };
         panel.refresh_status_text();
         panel.refresh_outbox_count();
+        panel.update_inventory_snapshot();
         panel
     }
 
@@ -207,6 +255,16 @@ impl CameraPanel {
         self.outbox_pending
     }
 
+    #[must_use]
+    pub fn is_camera_enabled(&self, id: &str) -> Option<bool> {
+        self.profiles.get(id).map(|p| p.enabled)
+    }
+
+    #[must_use]
+    pub fn has_retry_pending(&self, id: &str) -> bool {
+        self.retries.contains_key(id)
+    }
+
     pub fn cancel_edit(&mut self) {
         if self.editing_region {
             self.finish_edit();
@@ -222,7 +280,7 @@ impl CameraPanel {
     }
 
     fn camera_state(&self, id: &str) -> CameraState {
-        if self.pending_rtsp.contains(id) {
+        if self.has_pending_rtsp(id) {
             CameraState::Connecting
         } else {
             self.cameras
@@ -254,15 +312,14 @@ impl CameraPanel {
             CameraState::Live => {
                 self.status_text = match profile.mode.as_str() {
                     "demo" => "Video mẫu · ONNX CPU.".to_string(),
-                    "phone" => {
-                        "Giữ số người đồng thời lớn nhất, đặt đợt mới sau 60s trống.".to_string()
-                    }
-                    _ => "Đang đếm lượt (ONNX CPU tách tiến trình).".to_string(),
+                    _ => "Ghi nhận 1 lần/ngày theo phòng hoặc camera (tự bỏ qua trùng lặp).".to_string(),
                 };
             }
             CameraState::Idle => {
                 self.status_text = match profile.mode.as_str() {
-                    "ezviz" => "Mở Cấu hình và nhập URL RTSP để dùng camera này.".to_string(),
+                    "rtsp_direct" if profile.needs_rtsp_url() => {
+                        "Mở Cấu hình và nhập URL RTSP để dùng camera này.".to_string()
+                    }
                     "rtsp" => "PC cần truy cập được mạng chứa camera.".to_string(),
                     "rtsp_direct" => {
                         "PC cần truy cập được địa chỉ RTSP của camera hoặc đầu ghi.".to_string()
@@ -276,7 +333,7 @@ impl CameraPanel {
                 };
             }
             CameraState::Connecting | CameraState::Stopping | CameraState::Error => {
-                if self.pending_rtsp.contains(id) {
+                if self.has_pending_rtsp(id) {
                     self.status_text = "Đang khởi động go2rtc…".to_string();
                 } else if let Some(cam) = self.cameras.get(id) {
                     self.status_text = cam.message.clone();
@@ -330,30 +387,112 @@ impl CameraPanel {
         save_profiles(&self.settings_path, &ordered)
     }
 
-    fn toggle_selected(&mut self) {
-        let Some(key) = self.selected_id.clone() else {
-            return;
-        };
-        if self.pending_rtsp.contains(&key) {
+    #[must_use]
+    pub fn with_photo_support(
+        mut self,
+        store: Option<Arc<PhotoContextStore>>,
+        writer: Option<Arc<PhotoWriter>>,
+    ) -> Self {
+        for camera in self.cameras.values_mut() {
+            camera.photo_context_store = store.clone();
+            camera.photo_writer = writer.clone();
+        }
+        self.photo_context_store = store;
+        self.photo_writer = writer;
+        self
+    }
+
+    fn set_workstation_context(&mut self, hotel_id: Option<&str>, workstation_id: Option<&str>) {
+        let hotel_changed = self.hotel_id.as_deref() != hotel_id;
+        let ws_changed = self.workstation_id.as_deref() != workstation_id;
+        if !hotel_changed && !ws_changed {
             return;
         }
-        let Some(profile) = self.profiles.get(&key).cloned() else {
+        self.hotel_id = hotel_id.map(str::to_owned);
+        self.workstation_id = workstation_id.map(str::to_owned);
+        for camera in self.cameras.values_mut() {
+            if hotel_changed {
+                camera.hotel_id = None;
+                camera.poll(None, true);
+                camera.counter.clear_tracks();
+                camera.hotel_id.clone_from(&self.hotel_id);
+            }
+            camera.workstation_id.clone_from(&self.workstation_id);
+            camera.photo_context_store.clone_from(&self.photo_context_store);
+            camera.photo_writer.clone_from(&self.photo_writer);
+            camera.sync_daily_capture_state();
+        }
+    }
+
+    pub fn background_tick(&mut self, enabled: bool, hotel_id: Option<&str>) {
+        self.background_tick_full(enabled, hotel_id, None);
+    }
+
+    pub fn background_tick_full(
+        &mut self,
+        enabled: bool,
+        hotel_id: Option<&str>,
+        workstation_id: Option<&str>,
+    ) {
+        if self.monitor_enabled && !enabled {
+            self.shutdown();
+        }
+        self.monitor_enabled = enabled;
+        self.set_workstation_context(
+            enabled.then_some(hotel_id).flatten(),
+            enabled.then_some(workstation_id).flatten(),
+        );
+        if enabled {
+            self.auto_start_enabled_cameras();
+        }
+        self.poll_background();
+    }
+
+    fn has_pending_rtsp(&self, camera_id: &str) -> bool {
+        self.pending_rtsp.get(camera_id) == Some(&false)
+    }
+
+    fn auto_start_enabled_cameras(&mut self) {
+        if self.auto_started {
+            return;
+        }
+        self.auto_started = true;
+        let keys = self.profile_order.clone();
+        for key in keys {
+            if let Some(profile) = self.profiles.get(&key) {
+                if profile.enabled {
+                    self.start_camera_by_id(&key);
+                }
+            }
+        }
+    }
+
+    fn start_camera_by_id(&mut self, key: &str) {
+        if !self.monitor_enabled || self.pending_rtsp.contains_key(key) {
+            return;
+        }
+        let Some(profile) = self.profiles.get(key).cloned() else {
             return;
         };
-        let is_running = self
-            .cameras
-            .get(&key)
-            .is_some_and(|c| c.session.is_some());
-        if is_running {
-            if let Some(cam) = self.cameras.get_mut(&key) {
-                cam.stop();
+        if profile.needs_rtsp_url() {
+            return;
+        }
+        if let Some(cam) = self.cameras.get_mut(key) {
+            if cam.session.is_some() {
+                return;
             }
-        } else if matches!(profile.mode.as_str(), "rtsp" | "rtsp_direct") {
+            cam.hotel_id = self.hotel_id.clone();
+            cam.workstation_id = self.workstation_id.clone();
+            cam.photo_context_store = self.photo_context_store.clone();
+            cam.photo_writer = self.photo_writer.clone();
+        }
+
+        if matches!(profile.mode.as_str(), "rtsp" | "rtsp_direct") {
             match self.ensure_relay() {
                 Ok(ready) => {
-                    self.pending_rtsp.insert(key.clone());
+                    self.pending_rtsp.insert(key.to_string(), false);
                     let tx = self.bg_tx.clone();
-                    let cam_id = key;
+                    let cam_id = key.to_string();
                     let mode = profile.mode;
                     let stream = profile.stream;
                     thread::spawn(move || {
@@ -372,25 +511,139 @@ impl CameraPanel {
                     });
                 }
                 Err(err) => {
-                    if let Some(cam) = self.cameras.get_mut(&key) {
+                    if let Some(cam) = self.cameras.get_mut(key) {
                         cam.state = CameraState::Error;
                         cam.message = err;
                     }
                 }
             }
-        } else if matches!(profile.mode.as_str(), "demo" | "phone" | "ezviz")
-            && let Some(cam) = self.cameras.get_mut(&key)
+        } else if matches!(profile.mode.as_str(), "demo" | "phone")
+            && self.cameras.contains_key(key)
         {
-            cam.start(&profile.mode, "");
+            match self.ensure_relay() {
+                Ok(ready) => {
+                    self.pending_rtsp.insert(key.to_string(), false);
+                    let tx = self.bg_tx.clone();
+                    let cam_id = key.to_string();
+                    let mode = profile.mode;
+                    thread::spawn(move || {
+                        if ready || wait_for_relay_ready(Duration::from_millis(2500)) {
+                            if let Ok(sn) = stream_name(&cam_id) {
+                                let _ = register_push_stream(&sn);
+                            }
+                        }
+                        let _ = tx.send(BgMessage::PushStarted {
+                            camera_id: cam_id,
+                            mode,
+                        });
+                    });
+                }
+                Err(_) => {
+                    // Local counting and photo capture should still run even if go2rtc is unavailable.
+                    if let Some(cam) = self.cameras.get_mut(key) {
+                        cam.start(&profile.mode, key);
+                    }
+                }
+            }
         }
+        self.update_inventory_snapshot();
         self.refresh_status_text();
+    }
+
+    pub fn stop_camera_by_id(&mut self, key: &str, manual: bool) {
+        if let Some(cancelled) = self.pending_rtsp.get_mut(key) {
+            *cancelled = true;
+        }
+        if manual {
+            self.retries.remove(key);
+            if let Some(p) = self.profiles.get_mut(key) {
+                p.enabled = false;
+            }
+            let _ = self.persist_profiles();
+        }
+        if let Some(cam) = self.cameras.get_mut(key) {
+            cam.stop();
+            if let Ok(sn) = stream_name(key) {
+                let _ = remove_stream(&sn);
+            }
+            if manual && cam.session.is_none() {
+                cam.state = CameraState::Idle;
+                cam.message.clear();
+            }
+        }
+        self.update_inventory_snapshot();
+        self.refresh_status_text();
+    }
+
+    pub fn update_inventory_snapshot(&self) {
+        let Some(ref tracker) = self.inventory_tracker else {
+            return;
+        };
+        if self.config_error {
+            tracker.update_snapshot(CameraInventorySnapshot::ReadError);
+            return;
+        }
+        let mut items = Vec::with_capacity(self.profile_order.len());
+        for key in &self.profile_order {
+            let Some(p) = self.profiles.get(key) else {
+                continue;
+            };
+            let status = if !p.enabled || !self.monitor_enabled {
+                CameraInventoryStatus::Stopped
+            } else if self.has_pending_rtsp(key) {
+                CameraInventoryStatus::Connecting
+            } else if let Some(cam) = self.cameras.get(key) {
+                match cam.state {
+                    CameraState::Live => CameraInventoryStatus::Running,
+                    CameraState::Connecting | CameraState::Stopping => {
+                        CameraInventoryStatus::Connecting
+                    }
+                    CameraState::Error => CameraInventoryStatus::Error,
+                    CameraState::Idle => CameraInventoryStatus::Stopped,
+                }
+            } else {
+                CameraInventoryStatus::Stopped
+            };
+            items.push(CameraInventoryItem {
+                camera_id: p.id.clone(),
+                name: p.name.clone(),
+                status,
+            });
+        }
+        tracker.update_snapshot(CameraInventorySnapshot::Valid(items));
+    }
+
+    fn toggle_selected(&mut self) {
+        let Some(key) = self.selected_id.clone() else {
+            return;
+        };
+        let is_running = self.has_pending_rtsp(&key)
+            || self.cameras.get(&key).is_some_and(|c| c.session.is_some())
+            || self.retries.contains_key(&key);
+        if is_running {
+            self.stop_camera_by_id(&key, true);
+        } else {
+            if let Some(p) = self.profiles.get_mut(&key) {
+                if p.needs_rtsp_url() {
+                    return;
+                }
+                p.enabled = true;
+            }
+            let _ = self.persist_profiles();
+            self.start_camera_by_id(&key);
+        }
     }
 
     fn poll_background(&mut self) {
         loop {
             match self.bg_rx.try_recv() {
                 Ok(BgMessage::RtspStarted { camera_id, result }) => {
-                    self.pending_rtsp.remove(&camera_id);
+                    let current = self.pending_rtsp.remove(&camera_id) == Some(false);
+                    if !current || !self.monitor_enabled
+                        || !self.profiles.get(&camera_id).is_some_and(|profile| profile.enabled)
+                    {
+                        continue;
+                    }
                     if let Some(cam) = self.cameras.get_mut(&camera_id) {
                         match result {
                             Ok(endpoint) => cam.start("rtsp", &endpoint),
@@ -403,6 +656,26 @@ impl CameraPanel {
                     if self.selected_id.as_deref() == Some(camera_id.as_str()) {
                         self.refresh_status_text();
                     }
+                    self.update_inventory_snapshot();
+                }
+                Ok(BgMessage::PushStarted { camera_id, mode }) => {
+                    let current = self.pending_rtsp.remove(&camera_id) == Some(false);
+                    if !current
+                        || !self.monitor_enabled
+                        || !self
+                            .profiles
+                            .get(&camera_id)
+                            .is_some_and(|profile| profile.enabled)
+                    {
+                        continue;
+                    }
+                    if let Some(cam) = self.cameras.get_mut(&camera_id) {
+                        cam.start(&mode, &camera_id);
+                    }
+                    if self.selected_id.as_deref() == Some(camera_id.as_str()) {
+                        self.refresh_status_text();
+                    }
+                    self.update_inventory_snapshot();
                 }
                 Ok(BgMessage::ProbeFinished {
                     stream_value,
@@ -431,12 +704,14 @@ impl CameraPanel {
                     } else {
                         self.status_text = "Đã lưu và đăng ký luồng với go2rtc.".to_string();
                     }
+                    self.update_inventory_snapshot();
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
 
         let mut count_changed = false;
+        let mut status_changed = false;
         let keys = self.profile_order.clone();
         for key in keys {
             let selected = self.selected_id.as_deref() == Some(key.as_str());
@@ -456,6 +731,9 @@ impl CameraPanel {
                 if delta_total {
                     count_changed = true;
                 }
+                if state_or_msg_changed {
+                    status_changed = true;
+                }
                 if selected && changed {
                     if self.editing_region && !is_live {
                         self.finish_edit();
@@ -467,6 +745,59 @@ impl CameraPanel {
             }
         }
 
+        // Bounded backoff retry for dropped / no-frame workers (preserving manual Stop)
+        let now = Instant::now();
+        let retry_keys = self.profile_order.clone();
+        for key in retry_keys {
+            let Some(profile) = self.profiles.get(&key).cloned() else {
+                continue;
+            };
+            let is_live = self
+                .cameras
+                .get(&key)
+                .is_some_and(|c| c.state == CameraState::Live);
+            if is_live {
+                self.retries.remove(&key);
+                continue;
+            }
+            let is_busy = self.pending_rtsp.contains_key(&key)
+                || self
+                    .cameras
+                    .get(&key)
+                    .is_some_and(|c| c.session.is_some() || c.state == CameraState::Stopping);
+            if self.monitor_enabled && profile.enabled && !is_busy {
+                let is_error = self
+                    .cameras
+                    .get(&key)
+                    .is_some_and(|c| c.state == CameraState::Error);
+                let session_dead = self
+                    .cameras
+                    .get(&key)
+                    .is_some_and(|c| c.session.is_none());
+                if is_error || session_dead {
+                    let retry = self.retries.entry(key.clone()).or_insert_with(|| {
+                        let delay = Duration::from_secs(CAMERA_RETRY_DELAYS_SECONDS[0]);
+                        CameraRetryState {
+                            attempts: 1,
+                            next_attempt_at: now + delay,
+                        }
+                    });
+                    if now >= retry.next_attempt_at {
+                        let idx = (retry.attempts as usize).min(CAMERA_RETRY_DELAYS_SECONDS.len() - 1);
+                        let next_delay = Duration::from_secs(CAMERA_RETRY_DELAYS_SECONDS[idx]);
+                        retry.attempts = retry.attempts.saturating_add(1);
+                        retry.next_attempt_at = now + next_delay;
+                        status_changed = true;
+                        self.start_camera_by_id(&key);
+                    }
+                }
+            }
+        }
+
+        if status_changed {
+            self.update_inventory_snapshot();
+        }
+
         if count_changed || self.last_outbox_refresh.elapsed() >= Duration::from_secs(2) {
             self.refresh_outbox_count();
         }
@@ -475,6 +806,7 @@ impl CameraPanel {
     #[must_use]
     pub fn has_active_streams(&self) -> bool {
         !self.pending_rtsp.is_empty()
+            || !self.retries.is_empty()
             || self.cameras.values().any(|c| c.session.is_some())
             || self
                 .dialog
@@ -483,8 +815,6 @@ impl CameraPanel {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        self.poll_background();
-
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.confirm_action.is_some() {
                 self.confirm_action = None;
@@ -496,7 +826,7 @@ impl CameraPanel {
         }
 
         egui::SidePanel::left("camera_sidebar")
-            .exact_width(232.0)
+            .exact_width(252.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(card_frame(14.0))
@@ -505,7 +835,7 @@ impl CameraPanel {
             });
 
         egui::SidePanel::right("camera_counter_panel")
-            .exact_width(222.0)
+            .exact_width(244.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(card_frame(14.0))
@@ -557,17 +887,18 @@ impl CameraPanel {
         ui.horizontal(|ui| {
             section_accent_bar(ui);
             ui.add_space(4.0);
-            ui.label(rt_semibold("Camera", 14.5, INK));
+            ui.label(rt_semibold("Camera", 16.5, INK));
             count_badge(ui, self.profile_order.len());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_add = !self.config_error && !self.editing_region;
+                let can_add =
+                    !self.config_error && !self.editing_region && self.profile_order.len() < 500;
                 if action_button(
                     ui,
                     "+ Thêm",
                     ButtonVariant::Primary,
                     can_add,
-                    Some(74.0),
-                    30.0,
+                    Some(84.0),
+                    32.0,
                 )
                 .clicked()
                 {
@@ -583,7 +914,7 @@ impl CameraPanel {
         if self.profile_order.is_empty() {
             ui.add_space(28.0);
             ui.vertical_centered(|ui| {
-                ui.label(rt_semibold("Chưa có camera", 13.5, INK));
+                ui.label(rt_semibold("Chưa có camera", 15.5, INK));
                 ui.add_space(6.0);
                 if !self.config_error
                     && action_button(
@@ -591,8 +922,8 @@ impl CameraPanel {
                         "Thêm camera đầu tiên",
                         ButtonVariant::Secondary,
                         !self.editing_region,
-                        Some(176.0),
-                        34.0,
+                        Some(204.0),
+                        36.0,
                     )
                     .clicked()
                 {
@@ -616,7 +947,7 @@ impl CameraPanel {
                     let count = self.cameras.get(&id).map_or(0, |c| c.counter.total());
 
                     let row_w = ui.available_width();
-                    let row_h = 54.0;
+                    let row_h = 58.0;
                     let (rect, response) = ui
                         .allocate_exact_size(Vec2::new(row_w, row_h), Sense::click())
                         .pipe_cursor();
@@ -633,7 +964,7 @@ impl CameraPanel {
                     painter.rect(rect, Rounding::same(8.0), fill, stroke);
 
                     // Top row: dot + camera name + state/count
-                    let dot_center = Pos2::new(rect.left() + 14.0, rect.top() + 19.0);
+                    let dot_center = Pos2::new(rect.left() + 14.0, rect.top() + 19.5);
                     paint_status_dot(painter, dot_center, tone, st == CameraState::Live);
 
                     let (_, _, _, state_color) = tone.colors();
@@ -644,7 +975,7 @@ impl CameraPanel {
                     };
                     let right_galley = painter.layout_no_wrap(
                         right_text,
-                        font_semibold(12.0),
+                        font_semibold(13.5),
                         if st == CameraState::Live {
                             GREEN_INK
                         } else {
@@ -653,7 +984,7 @@ impl CameraPanel {
                     );
                     let right_x = rect.right() - 10.0 - right_galley.size().x;
                     painter.galley(
-                        Pos2::new(right_x, rect.top() + 12.0),
+                        Pos2::new(right_x, rect.top() + 11.0),
                         right_galley,
                         state_color,
                     );
@@ -661,25 +992,25 @@ impl CameraPanel {
                     let max_name_w = (right_x - (rect.left() + 26.0) - 8.0).max(40.0);
                     let mut name_galley = painter.layout_no_wrap(
                         profile.name.clone(),
-                        font_semibold(13.5),
+                        font_semibold(15.5),
                         INK,
                     );
                     if name_galley.size().x > max_name_w {
                         let clipped = truncate_chars(&profile.name, 16);
-                        name_galley = painter.layout_no_wrap(clipped, font_semibold(13.5), INK);
+                        name_galley = painter.layout_no_wrap(clipped, font_semibold(15.5), INK);
                     }
                     painter.galley(
-                        Pos2::new(rect.left() + 26.0, rect.top() + 10.0),
+                        Pos2::new(rect.left() + 26.0, rect.top() + 9.0),
                         name_galley,
                         INK,
                     );
 
                     // Bottom row: source kind
                     painter.text(
-                        Pos2::new(rect.left() + 26.0, rect.top() + 33.0),
+                        Pos2::new(rect.left() + 26.0, rect.top() + 34.0),
                         Align2::LEFT_TOP,
                         mode_short_label(&profile.mode),
-                        font_regular(12.0),
+                        font_regular(13.5),
                         MUTED,
                     );
 
@@ -704,7 +1035,8 @@ impl CameraPanel {
             .and_then(|id| self.profiles.get(id).cloned());
         let st = selected.as_ref().map(|id| self.camera_state(id));
         let busy = selected.as_ref().is_some_and(|id| {
-            self.pending_rtsp.contains(id)
+            self.has_pending_rtsp(id)
+                || self.retries.contains_key(id)
                 || self.cameras.get(id).is_some_and(|c| c.session.is_some())
         });
 
@@ -735,12 +1067,8 @@ impl CameraPanel {
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_toggle = profile.is_some()
+                    let can_toggle = profile.as_ref().is_some_and(|p| !p.needs_rtsp_url())
                         && st != Some(CameraState::Stopping)
-                        && !selected
-                            .as_ref()
-                            .is_some_and(|id| self.pending_rtsp.contains(id))
-                        && !(st == Some(CameraState::Error) && busy)
                         && !self.editing_region;
                     let (toggle_label, toggle_variant) = if busy {
                         ("Dừng", ButtonVariant::Danger)
@@ -761,8 +1089,7 @@ impl CameraPanel {
                     }
 
                     ui.add_space(4.0);
-                    let can_config =
-                        profile.is_some() && !busy && !self.editing_region && !self.config_error;
+                    let can_config = profile.is_some() && !self.editing_region && !self.config_error;
                     let cfg_resp = action_button(
                         ui,
                         "Cấu hình",
@@ -773,8 +1100,6 @@ impl CameraPanel {
                     );
                     if cfg_resp.clicked() {
                         self.open_profile_dialog(profile.as_ref());
-                    } else if !can_config && busy {
-                        cfg_resp.on_hover_text("Dừng camera để chỉnh cấu hình");
                     }
                 });
             });
@@ -830,7 +1155,7 @@ impl CameraPanel {
         ui.horizontal(|ui| {
             section_accent_bar(ui);
             ui.add_space(4.0);
-            ui.label(rt_semibold("Lượt ra/vào", 14.5, INK));
+            ui.label(rt_semibold("Lượt xuất hiện", 14.5, INK));
             if let Some(st) = state_val {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     status_pill(ui, state_tone(st), st.label_vi());
@@ -1051,7 +1376,7 @@ impl CameraPanel {
                 CameraState::Error => (
                     StatusTone::Danger,
                     "Không nhận được tín hiệu",
-                    Some("Kiểm tra kết nối rồi bấm Bắt đầu"),
+                    Some("Kiểm tra kết nối camera"),
                 ),
                 _ => (
                     StatusTone::Neutral,
@@ -1263,6 +1588,10 @@ impl CameraPanel {
         }
         .to_string();
 
+        let counting_mode = profile.map(|p| p.counting_mode).unwrap_or(CountingMode::Appearance);
+        let counting_line = profile.and_then(|p| p.counting_line);
+        let photo_capture_enabled = profile.map(|p| p.photo_capture_enabled).unwrap_or(false);
+
         self.dialog = Some(ProfileDialogState {
             editing_id: profile.map(|p| p.id.clone()),
             original_mode: profile.map(|p| p.mode.clone()),
@@ -1279,6 +1608,9 @@ impl CameraPanel {
             confirm_delete: false,
             notice,
             notice_tone: StatusTone::Neutral,
+            photo_capture_enabled,
+            counting_mode,
+            counting_line,
         });
     }
 
@@ -1306,15 +1638,15 @@ impl CameraPanel {
             .frame(modal_frame())
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(480.0)
-            .max_width(480.0)
+            .default_width(500.0)
+            .max_width(500.0)
             .show(ctx, |ui| {
                 let Some(dlg) = self.dialog.as_mut() else {
                     return;
                 };
 
                 ui.horizontal(|ui| {
-                    ui.label(rt_semibold(title, 16.5, INK));
+                    ui.label(rt_semibold(title, 18.5, INK));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !dlg.saving
                             && ui
@@ -1334,21 +1666,21 @@ impl CameraPanel {
                     .num_columns(2)
                     .spacing([14.0, 12.0])
                     .show(ui, |ui| {
-                        ui.label(rt_semibold("Tên camera", 13.0, INK));
+                        ui.label(rt_semibold("Tên camera", 15.0, INK));
                         ui.add_enabled(
                             !dlg.saving,
                             egui::TextEdit::singleline(&mut dlg.name)
-                                .desired_width(330.0)
+                                .desired_width(340.0)
                                 .margin(Margin::symmetric(10.0, 7.0))
                                 .hint_text("VD: Quầy lễ tân"),
                         );
                         ui.end_row();
 
-                        ui.label(rt_semibold("Nguồn hình", 13.0, INK));
+                        ui.label(rt_semibold("Nguồn hình", 15.0, INK));
                         let prev_mode = dlg.mode_choice.clone();
                         ui.add_enabled_ui(!dlg.saving, |ui| {
                             egui::ComboBox::from_id_salt("camera_mode_combo")
-                                .width(330.0)
+                                .width(340.0)
                                 .selected_text(mode_label(&dlg.mode_choice))
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut dlg.mode_choice, "rtsp".into(), "RTSP");
@@ -1376,12 +1708,12 @@ impl CameraPanel {
                         ui.end_row();
 
                         if dlg.mode_choice == "rtsp" {
-                            ui.label(rt_semibold("URL RTSP", 13.0, INK));
+                            ui.label(rt_semibold("URL RTSP", 15.0, INK));
                             ui.add_enabled(
                                 !dlg.saving,
                                 egui::TextEdit::singleline(&mut dlg.stream)
                                     .password(!dlg.reveal)
-                                    .desired_width(330.0)
+                                    .desired_width(340.0)
                                     .margin(Margin::symmetric(10.0, 7.0))
                                     .hint_text("rtsp://user:pass@192.168.1.x:554/..."),
                             );
@@ -1398,8 +1730,8 @@ impl CameraPanel {
                                     },
                                     ButtonVariant::Secondary,
                                     !dlg.probing && !dlg.saving,
-                                    Some(114.0),
-                                    32.0,
+                                    Some(118.0),
+                                    34.0,
                                 )
                                 .clicked()
                                 {
@@ -1428,10 +1760,78 @@ impl CameraPanel {
                                 if toggle_switch(ui, dlg.reveal, !dlg.saving).clicked() {
                                     dlg.reveal = !dlg.reveal;
                                 }
-                                ui.label(rt_regular("Hiện địa chỉ", 12.5, MUTED));
+                                ui.label(rt_regular("Hiện địa chỉ", 14.5, MUTED));
                             });
                             ui.end_row();
                         }
+
+                        ui.label(rt_semibold("Chế độ đếm", 15.0, INK));
+                        ui.add_enabled_ui(!dlg.saving, |ui| {
+                            let mut mode_idx = match dlg.counting_mode {
+                                CountingMode::Appearance => 0,
+                                CountingMode::Crossing => 1,
+                            };
+                            egui::ComboBox::from_id_salt("camera_counting_mode_combo")
+                                .width(340.0)
+                                .selected_text(match dlg.counting_mode {
+                                    CountingMode::Appearance => "Lượt xuất hiện",
+                                    CountingMode::Crossing => "Hai chiều cửa ra vào",
+                                })
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(&mut mode_idx, 0, "Lượt xuất hiện")
+                                        .clicked()
+                                    {
+                                        dlg.counting_mode = CountingMode::Appearance;
+                                    }
+                                    if ui
+                                        .selectable_value(&mut mode_idx, 1, "Hai chiều cửa ra vào")
+                                        .clicked()
+                                    {
+                                        dlg.counting_mode = CountingMode::Crossing;
+                                        if dlg.counting_line.is_none() {
+                                            dlg.counting_line = Some(CountingLine {
+                                                start: [WIDTH / 4, HEIGHT / 2],
+                                                end: [3 * WIDTH / 4, HEIGHT / 2],
+                                                inside_side: 1,
+                                            });
+                                        }
+                                    }
+                                });
+                        });
+                        ui.end_row();
+
+                        let is_confirmed = self.photo_context_store.as_ref().is_some_and(|store| {
+                            if let (Some(h_id), Some(w_id)) = (&self.hotel_id, &self.workstation_id) {
+                                if let Some(edit_id) = &dlg.editing_id {
+                                    store.get_confirmed_context(h_id, w_id, edit_id, Utc::now()).is_some()
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        });
+
+                        ui.label(rt_semibold("Chụp ảnh lượt đếm", 15.0, INK));
+                        ui.horizontal(|ui| {
+                            let can_toggle = is_confirmed && dlg.mode_choice != "demo" && !dlg.saving;
+                            if toggle_switch(ui, dlg.photo_capture_enabled, can_toggle).clicked() && can_toggle {
+                                dlg.photo_capture_enabled = !dlg.photo_capture_enabled;
+                            }
+                            ui.add_space(8.0);
+                            let hint_text = if dlg.mode_choice == "demo" {
+                                "Video mẫu không hỗ trợ chụp ảnh"
+                            } else if !is_confirmed {
+                                "Cần liên kết trạm và camera trên hệ thống quản lý để bật lưu ảnh"
+                            } else if dlg.photo_capture_enabled {
+                                "Đang bật lưu ảnh cục bộ"
+                            } else {
+                                "Đang tắt lưu ảnh"
+                            };
+                            ui.label(rt_regular(hint_text, 14.0, MUTED));
+                        });
+                        ui.end_row();
                     });
 
                 if !dlg.notice.is_empty() {
@@ -1445,15 +1845,15 @@ impl CameraPanel {
 
                 if dlg.confirm_delete {
                     ui.horizontal(|ui| {
-                        ui.label(rt_semibold("Xóa cấu hình camera này?", 13.5, DANGER_INK));
+                        ui.label(rt_semibold("Xóa cấu hình camera này?", 15.0, DANGER_INK));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if action_button(
                                 ui,
                                 "Xác nhận xóa",
                                 ButtonVariant::Danger,
                                 true,
-                                Some(118.0),
-                                34.0,
+                                Some(124.0),
+                                36.0,
                             )
                             .clicked()
                                 && let Some(edit_id) = dlg.editing_id.clone()
@@ -1466,8 +1866,8 @@ impl CameraPanel {
                                 "Hủy",
                                 ButtonVariant::Secondary,
                                 true,
-                                Some(76.0),
-                                34.0,
+                                Some(80.0),
+                                36.0,
                             )
                             .clicked()
                             {
@@ -1483,8 +1883,8 @@ impl CameraPanel {
                                 "Xóa camera",
                                 ButtonVariant::DangerSoft,
                                 !dlg.saving,
-                                Some(106.0),
-                                34.0,
+                                Some(112.0),
+                                36.0,
                             )
                             .clicked()
                         {
@@ -1500,8 +1900,8 @@ impl CameraPanel {
                                 },
                                 ButtonVariant::Primary,
                                 !dlg.saving,
-                                Some(112.0),
-                                34.0,
+                                Some(120.0),
+                                36.0,
                             )
                             .clicked()
                             {
@@ -1513,8 +1913,8 @@ impl CameraPanel {
                                 "Hủy",
                                 ButtonVariant::Secondary,
                                 !dlg.saving,
-                                Some(78.0),
-                                34.0,
+                                Some(80.0),
+                                36.0,
                             )
                             .clicked()
                             {
@@ -1579,7 +1979,9 @@ impl CameraPanel {
                     dlg.confirm_delete = false;
                 }
             } else {
+                self.stop_camera_by_id(&del_id, false);
                 self.cameras.remove(&del_id);
+                self.update_inventory_snapshot();
                 if orig_mode.as_deref() == Some("rtsp_direct") {
                     thread::spawn(move || {
                         if let Ok(n) = stream_name(&del_id) {
@@ -1605,9 +2007,14 @@ impl CameraPanel {
             return;
         };
         let cam_name = dlg.name.trim().to_string();
-        if cam_name.is_empty() || cam_name.chars().count() > 60 {
+        if cam_name.is_empty() || cam_name.chars().count() > 120 {
             dlg.notice_tone = StatusTone::Danger;
-            dlg.notice = "Nhập tên camera tối đa 60 ký tự.".to_string();
+            dlg.notice = "Nhập tên camera từ 1 đến 120 ký tự.".to_string();
+            return;
+        }
+        if dlg.editing_id.is_none() && self.profile_order.len() >= 500 {
+            dlg.notice_tone = StatusTone::Danger;
+            dlg.notice = "Đã đạt giới hạn tối đa 500 camera trên hệ thống.".to_string();
             return;
         }
         let (kind, stream_value) = if dlg.mode_choice != "rtsp" {
@@ -1645,14 +2052,33 @@ impl CameraPanel {
         let key = editing_id.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         let orig_mode = dlg.original_mode.clone();
 
+        let prev_enabled = self.profiles.get(&key).map(|p| p.enabled).unwrap_or(true);
+        let is_confirmed = self.photo_context_store.as_ref().is_some_and(|store| {
+            if let (Some(h_id), Some(w_id)) = (&self.hotel_id, &self.workstation_id) {
+                store.get_confirmed_context(h_id, w_id, &key, Utc::now()).is_some()
+            } else {
+                false
+            }
+        });
+        let photo_capture_enabled = if is_confirmed && kind != "demo" {
+            dlg.photo_capture_enabled
+        } else {
+            false
+        };
+        let counting_mode = dlg.counting_mode;
+        let counting_line = dlg.counting_line;
         let new_profile = CameraProfile {
             id: key.clone(),
-            name: cam_name,
+            name: cam_name.clone(),
             area: dlg.original_area.clone(),
             mode: kind.clone(),
             stream: stream_value.clone(),
             zones: if same_source { dlg.original_zones } else { None },
             region: if same_source { dlg.original_region } else { None },
+            enabled: prev_enabled,
+            photo_capture_enabled,
+            counting_mode,
+            counting_line,
         };
 
         let is_new = !self.profiles.contains_key(&key);
@@ -1674,12 +2100,38 @@ impl CameraPanel {
             return;
         }
 
-        if !same_source {
-            self.cameras
-                .insert(key.clone(), CameraRuntime::new(key.clone(), self.outbox.clone()));
+        if is_new {
+            let mut cam = CameraRuntime::new(key.clone(), self.outbox.clone());
+            cam.counting_mode = counting_mode;
+            cam.counting_line = counting_line;
+            cam.photo_capture_enabled = photo_capture_enabled;
+            cam.camera_name = cam_name;
+            cam.photo_context_store = self.photo_context_store.clone();
+            cam.photo_writer = self.photo_writer.clone();
+            cam.workstation_id = self.workstation_id.clone();
+            cam.hotel_id = self.hotel_id.clone();
+            self.cameras.insert(key.clone(), cam);
+        } else {
+            if !same_source {
+                self.stop_camera_by_id(&key, false);
+            }
+            if let Some(cam) = self.cameras.get_mut(&key) {
+                cam.counting_mode = counting_mode;
+                cam.counting_line = counting_line;
+                cam.photo_capture_enabled = photo_capture_enabled;
+                cam.camera_name = cam_name;
+                cam.photo_context_store = self.photo_context_store.clone();
+                cam.photo_writer = self.photo_writer.clone();
+                cam.workstation_id = self.workstation_id.clone();
+                cam.hotel_id = self.hotel_id.clone();
+                if !same_source {
+                    cam.reset();
+                }
+            }
         }
+        self.update_inventory_snapshot();
 
-        if kind == "rtsp_direct" {
+        if kind == "rtsp_direct" && !same_source && !prev_enabled && !self.pending_rtsp.contains_key(&key) {
             if let Some(ref mut dlg2) = self.dialog {
                 dlg2.saving = true;
                 dlg2.notice_tone = StatusTone::Warning;
@@ -1709,7 +2161,7 @@ impl CameraPanel {
                 }
             }
         } else {
-            if orig_mode.as_deref() == Some("rtsp_direct") {
+            if orig_mode.as_deref() == Some("rtsp_direct") && kind != "rtsp_direct" {
                 let id_clean = key.clone();
                 thread::spawn(move || {
                     if let Ok(n) = stream_name(&id_clean) {
@@ -1774,6 +2226,12 @@ impl CameraPanel {
     }
 
     pub fn shutdown(&mut self) {
+        self.monitor_enabled = false;
+        self.auto_started = false;
+        for cancelled in self.pending_rtsp.values_mut() {
+            *cancelled = true;
+        }
+        self.retries.clear();
         for cam in self.cameras.values_mut() {
             cam.stop();
         }
@@ -1781,6 +2239,7 @@ impl CameraPanel {
             let _ = relay.kill();
             let _ = relay.wait();
         }
+        self.update_inventory_snapshot();
     }
 }
 
@@ -2000,4 +2459,30 @@ fn paint_corner_brackets(painter: &egui::Painter, r: Rect, color: Color32) {
         [r.right_bottom(), Pos2::new(r.right(), r.bottom() - len)],
         stroke,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_rtsp_registration_cannot_restart_the_camera() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut panel = CameraPanel::new(tmp.path().join("camera_settings.json"), None, None);
+        panel.monitor_enabled = true;
+        panel.cameras.insert(
+            "test".to_owned(),
+            CameraRuntime::new("test".to_owned(), None),
+        );
+        panel.pending_rtsp.insert("test".to_owned(), false);
+        panel.stop_camera_by_id("test", false);
+        panel.bg_tx.send(BgMessage::RtspStarted {
+            camera_id: "test".to_owned(),
+            result: Err("stale response".to_owned()),
+        }).unwrap();
+
+        panel.poll_background();
+        assert_eq!(panel.camera_state("test"), CameraState::Idle);
+        assert!(panel.pending_rtsp.is_empty());
+    }
 }

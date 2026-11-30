@@ -33,7 +33,7 @@ src/
     outbox.rs                    Hàng đợi SQLite ngoại tuyến (UUID ổn định, backoff 1s..300s)
     profiles.rs                  Lưu cấu hình camera_settings.json (mã hóa URL RTSP bằng Windows DPAPI)
     relay.rs                     Đăng ký luồng RTSP vào go2rtc cục bộ (127.0.0.1:1984 / :8554)
-    geometry.rs                  Tọa độ 960x540, Zone & Win32 window restore
+    geometry.rs                  Tọa độ 960x540, vùng đếm và đường dẫn tài nguyên
   ui/
     theme.rs                     Bảng màu VietSage & font Segoe UI tiếng Việt
     station_window.rs            Cửa sổ eframe 2 tab in-place + Windows tray icon + tự khởi động
@@ -68,7 +68,15 @@ cargo build --release
 
 - Dữ liệu ghép nối trạm, tài khoản (DPAPI) và hàng đợi sự kiện camera (`camera_outbox.db`) lưu tại `%APPDATA%\VietSage\Scanner` (hoặc `VIETSAGE_RUNTIME_DIR`).
 - Cấu hình camera lưu tại `camera_settings.json`.
+- Để đếm lượt xuất hiện, chọn nguồn **RTSP**, nhập URL của camera hoặc đầu ghi, thử kết nối, lưu rồi bấm **Bắt đầu**. PC chạy trạm cần truy cập được địa chỉ RTSP. Hồ sơ dùng nguồn chụp cửa sổ cũ cần nhập URL RTSP và khoanh lại vùng đếm sau khi đổi nguồn.
 - Cần có `ffmpeg.exe` và `ffprobe.exe` trong `PATH` để chạy luồng camera RTSP / Video mẫu / Phone.
+
+## Ảnh theo lượt đếm
+
+- Khi camera đã đồng bộ lên đúng khách sạn trên VietSage, mở cấu hình camera trên trạm và bật **Chụp ảnh lượt đếm**. Để ghi riêng lượt vào và ra, chọn chế độ đếm qua vạch và cấu hình hướng vào.
+- Ảnh lưu trên máy lễ tân dưới `Desktop\VietSage\images`, theo tên phòng đã gán trên web hoặc tên camera và ngày chụp. Ví dụ `phong-101\2026-11-30`. Nếu Desktop nằm trong thư mục đồng bộ, trạm dùng thư mục cục bộ và tạo lối tắt VietSage ngoài Desktop khi có thể.
+- Mở nhật ký camera trên VietSage từ máy lễ tân và chọn **Xem ảnh** ở lượt cần kiểm tra. Trình duyệt có thể yêu cầu quyền kết nối với trạm trên máy này.
+- Trạm tự dọn ảnh do trạm quản lý sau 30 ngày. Để xem lại bản sao, giữ tên file gốc và chép vào thư mục `khoi-phuc` bên trong thư mục phòng/camera. Lần mở lại đầu tiên đăng ký ảnh khôi phục và bắt đầu thời hạn 30 ngày.
 
 ## Cập nhật phiên bản (chỉ Production)
 

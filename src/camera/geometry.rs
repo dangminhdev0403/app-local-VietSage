@@ -1,4 +1,4 @@
-//! Shared geometry primitives and Windows helpers for the camera subsystem.
+//! Shared geometry primitives and path helpers for the camera subsystem.
 
 use std::env;
 use std::path::PathBuf;
@@ -61,34 +61,60 @@ pub fn foot(b: [i32; 4]) -> (i32, i32) {
     ((x1 + x2) / 2, y2.min(HEIGHT - 1))
 }
 
-#[cfg(windows)]
-pub fn restore_camera_window(title: &str) -> Result<(), String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, ShowWindow, SW_RESTORE,
-    };
-
-    let wide: Vec<u16> = OsStr::new(title)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string; passing a null class name
-    // queries any top-level window matching `title`.
-    let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
-    if hwnd.is_null() {
-        return Err(format!("Open the camera window '{title}' first"));
-    }
-    // SAFETY: `hwnd` was verified non-null immediately above.
-    let is_minimized = unsafe { IsIconic(hwnd) } != 0;
-    if is_minimized {
-        // SAFETY: `hwnd` is a valid top-level window handle and `SW_RESTORE` is a valid command.
-        unsafe { ShowWindow(hwnd, SW_RESTORE) };
-    }
-    Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountingLine {
+    pub start: [i32; 2],
+    pub end: [i32; 2],
+    /// Direction: +1 if positive cross product is inside, -1 if negative cross product is inside.
+    pub inside_side: i8,
 }
 
-#[cfg(not(windows))]
-pub fn restore_camera_window(title: &str) -> Result<(), String> {
-    Err(format!("Open the camera window '{title}' first"))
+impl CountingLine {
+    #[must_use]
+    pub const fn new(start: [i32; 2], end: [i32; 2], inside_side: i8) -> Self {
+        Self {
+            start,
+            end,
+            inside_side,
+        }
+    }
+
+    /// Evaluates which side of the line segment a point is on:
+    ///  1: strictly INSIDE
+    /// -1: strictly OUTSIDE
+    ///  0: on the line / deadband (15px) or outside segment projection
+    #[must_use]
+    pub fn side_of(&self, pt: (i32, i32)) -> i8 {
+        let dx = f64::from(self.end[0] - self.start[0]);
+        let dy = f64::from(self.end[1] - self.start[1]);
+        let len_sq = dx * dx + dy * dy;
+        if len_sq < 1.0 {
+            return 0;
+        }
+
+        let ptx = f64::from(pt.0 - self.start[0]);
+        let pty = f64::from(pt.1 - self.start[1]);
+
+        let cross = dx * pty - dy * ptx;
+        let dist = cross.abs() / len_sq.sqrt();
+
+        // 15-pixel deadband around the line to prevent jitter
+        if dist <= 15.0 {
+            return 0;
+        }
+
+        // Projection along line segment
+        let proj = ptx * dx + pty * dy;
+        if proj < -30.0 || proj > len_sq + 30.0 {
+            return 0;
+        }
+
+        let side = if cross > 0.0 { 1 } else { -1 };
+        let inside = side * (if self.inside_side >= 0 { 1 } else { -1 });
+        if inside > 0 {
+            1
+        } else {
+            -1
+        }
+    }
 }

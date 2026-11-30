@@ -18,8 +18,75 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::camera::detector::ONNXDetectorCPU;
-use crate::camera::geometry::{app_root_dir, restore_camera_window, HEIGHT, WIDTH};
+use crate::camera::geometry::{app_root_dir, HEIGHT, WIDTH};
+use crate::camera::relay::{is_relay_rtsp_ready, register_push_stream, stream_name};
 use crate::camera::tracker::PersonTracker;
+
+pub const MKV_CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
+const MAX_MKV_HEADER_BYTES: usize = 256 * 1024;
+
+#[must_use]
+pub fn find_mkv_cluster_offset(buf: &[u8]) -> Option<usize> {
+    buf.windows(MKV_CLUSTER_ID.len())
+        .position(|window| window == MKV_CLUSTER_ID)
+}
+
+#[derive(Debug, Default)]
+pub struct MkvStreamSplitter {
+    header: Option<Vec<u8>>,
+    pending: Vec<u8>,
+    overflowed: bool,
+}
+
+impl MkvStreamSplitter {
+    #[must_use]
+    pub fn header(&self) -> Option<&[u8]> {
+        self.header.as_deref()
+    }
+
+    pub fn feed(&mut self, chunk: &[u8]) -> Option<Vec<u8>> {
+        if self.header.is_some() || self.overflowed {
+            return Some(chunk.to_vec());
+        }
+        self.pending.extend_from_slice(chunk);
+        if let Some(pos) = find_mkv_cluster_offset(&self.pending) {
+            let cluster_tail = self.pending.split_off(pos);
+            self.header = Some(std::mem::take(&mut self.pending));
+            return Some(cluster_tail);
+        }
+        if self.pending.len() > MAX_MKV_HEADER_BYTES {
+            self.overflowed = true;
+            return Some(std::mem::take(&mut self.pending));
+        }
+        None
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MkvClusterResync {
+    tail: Vec<u8>,
+    synced: bool,
+}
+
+impl MkvClusterResync {
+    pub fn push(&mut self, chunk: &[u8]) -> Option<Vec<u8>> {
+        if self.synced {
+            return Some(chunk.to_vec());
+        }
+        let mut combined = Vec::with_capacity(self.tail.len() + chunk.len());
+        combined.extend_from_slice(&self.tail);
+        combined.extend_from_slice(chunk);
+        if let Some(pos) = find_mkv_cluster_offset(&combined) {
+            self.synced = true;
+            self.tail.clear();
+            return Some(combined[pos..].to_vec());
+        }
+        let keep = combined.len().min(MKV_CLUSTER_ID.len() - 1);
+        self.tail.clear();
+        self.tail.extend_from_slice(&combined[combined.len() - keep..]);
+        None
+    }
+}
 
 pub const TAG_EVENT: u8 = 1;
 pub const TAG_OBSERVATION: u8 = 2;
@@ -36,6 +103,8 @@ pub struct WorkerEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerObservation {
+    #[serde(default)]
+    pub frame_number: u64,
     pub seen_at: f64,
     pub boxes: Vec<(i64, [i32; 4])>,
     pub signatures: Vec<(i64, Vec<f32>)>,
@@ -215,26 +284,8 @@ fn resolve_input(mode: &str, address: &str) -> Result<(Vec<String>, String, &'st
                 "pipe:0".into(),
             ],
             frame_filter,
-            "Mất hình từ điện thoại. Kiểm tra cáp USB rồi bấm Bắt đầu để kết nối lại.",
+            "Mất hình từ điện thoại. Kiểm tra kết nối.",
         )),
-        "ezviz" => {
-            restore_camera_window("Ezviz Studio")
-                .map_err(|_| "Mở Live View trong EZVIZ Studio rồi thử lại.".to_string())?;
-            Ok((
-                vec![
-                    "-f".into(),
-                    "gdigrab".into(),
-                    "-draw_mouse".into(),
-                    "0".into(),
-                    "-framerate".into(),
-                    "12".into(),
-                    "-i".into(),
-                    "title=Ezviz Studio".into(),
-                ],
-                format!("crop=936:526:232:147,{frame_filter}"),
-                "Không lấy được hình EZVIZ. Hãy mở Live View, giữ cửa sổ ở kích thước đã dùng và thử lại.",
-            ))
-        }
         "rtsp" => {
             let lower = address.to_ascii_lowercase();
             if !(lower.starts_with("rtsp://") || lower.starts_with("rtsps://")) {
@@ -390,6 +441,8 @@ fn open_phone_scrcpy(
         if wirelessly { "--select-tcpip" } else { "--select-usb" },
         "--video-source=camera",
         "--camera-facing=back",
+        "--video-codec=h264",
+        "--video-codec-options=i-frame-interval=1",
         "--camera-size=1280x720",
         "--camera-fps=15",
         "--no-audio",
@@ -574,48 +627,244 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
         let frame_bytes = (WIDTH as usize) * (HEIGHT as usize) * 3;
         let mut raw = vec![0_u8; frame_bytes];
         let open_video = |phone: Option<(std::fs::File, Child)>| -> Result<_, String> {
-            let (stdin_cfg, phone_proc) = match phone {
-                Some((pipe, child)) => (Stdio::from(pipe), Some(child)),
-                None => (Stdio::null(), None),
-            };
-            let mut cmd = Command::new(&ffmpeg);
-            cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
-                .args(&input_args)
-                .args([
-                    "-map",
-                    "0:v:0",
-                    "-an",
-                    "-vf",
-                    &frame_filter,
-                    "-pix_fmt",
-                    "rgb24",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
-                .stdin(stdin_cfg)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
+            match phone {
+                Some((mut scrcpy_pipe, child)) => {
+                    let mut cmd = Command::new(&ffmpeg);
+                    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+                        .args(&input_args)
+                        .args([
+                            "-map",
+                            "0:v:0",
+                            "-an",
+                            "-vf",
+                            &frame_filter,
+                            "-pix_fmt",
+                            "rgb24",
+                            "-f",
+                            "rawvideo",
+                            "pipe:1",
+                        ])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
 
-            let Ok(mut child) = cmd.spawn() else {
-                stop_child(phone_proc);
-                return Err("Không khởi chạy được FFmpeg.".into());
-            };
-            let Some(raw_stdout) = child.stdout.take() else {
-                stop_child(Some(child));
-                stop_child(phone_proc);
-                return Err("Không mở được ống đọc hình FFmpeg.".into());
-            };
-            let pipe = BufReader::with_capacity(256 * 1024, raw_stdout);
-            *ffmpeg_child
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
-            Ok((pipe, phone_proc))
+                    let Ok(mut decoder_child) = cmd.spawn() else {
+                        stop_child(Some(child));
+                        return Err("Không khởi chạy được FFmpeg.".into());
+                    };
+                    let Some(mut decoder_stdin) = decoder_child.stdin.take() else {
+                        stop_child(Some(decoder_child));
+                        stop_child(Some(child));
+                        return Err("Không mở được ống ghi hình FFmpeg.".into());
+                    };
+                    let Some(raw_stdout) = decoder_child.stdout.take() else {
+                        stop_child(Some(decoder_child));
+                        stop_child(Some(child));
+                        return Err("Không mở được ống đọc hình FFmpeg.".into());
+                    };
+
+                    let target_stream = stream_name(&address).ok();
+                    let ffmpeg_bin = ffmpeg.clone();
+                    let stop_tee = Arc::clone(&stop);
+
+                    thread::spawn(move || {
+                        let (web_tx, web_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);
+                        let shared_header: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+                        let dropped_chunks = Arc::new(AtomicBool::new(false));
+
+                        let fw_thread = target_stream.map(|sn| {
+                            let rtsp_url = format!("rtsp://127.0.0.1:8554/{sn}");
+                            let stop_fw = Arc::clone(&stop_tee);
+                            let header_ref = Arc::clone(&shared_header);
+                            let dropped_ref = Arc::clone(&dropped_chunks);
+                            thread::spawn(move || {
+                                while !stop_fw.load(Ordering::Relaxed) {
+                                    if !is_relay_rtsp_ready() {
+                                        while web_rx.try_recv().is_ok() {}
+                                        thread::sleep(Duration::from_millis(250));
+                                        continue;
+                                    }
+                                    let header_bytes = header_ref
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
+                                    let Some(header_bytes) = header_bytes else {
+                                        thread::sleep(Duration::from_millis(50));
+                                        continue;
+                                    };
+                                    let _ = register_push_stream(&sn);
+
+                                    let mut fw_cmd = Command::new(&ffmpeg_bin);
+                                    fw_cmd.args([
+                                        "-nostdin",
+                                        "-hide_banner",
+                                        "-loglevel",
+                                        "error",
+                                        "-fflags",
+                                        "nobuffer",
+                                        "-probesize",
+                                        "65536",
+                                        "-analyzeduration",
+                                        "1000000",
+                                        "-f",
+                                        "matroska",
+                                        "-i",
+                                        "pipe:0",
+                                        "-map",
+                                        "0:v:0",
+                                        "-c:v",
+                                        "copy",
+                                        "-copyinkf",
+                                        "-an",
+                                        "-f",
+                                        "rtsp",
+                                        "-rtsp_transport",
+                                        "tcp",
+                                        &rtsp_url,
+                                    ])
+                                    .stdin(Stdio::piped())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null());
+                                    #[cfg(windows)]
+                                    {
+                                        use std::os::windows::process::CommandExt;
+                                        fw_cmd.creation_flags(CREATE_NO_WINDOW);
+                                    }
+                                    let Ok(mut fw_proc) = fw_cmd.spawn() else {
+                                        thread::sleep(Duration::from_secs(2));
+                                        continue;
+                                    };
+                                    let Some(mut fw_stdin) = fw_proc.stdin.take() else {
+                                        stop_child(Some(fw_proc));
+                                        thread::sleep(Duration::from_secs(2));
+                                        continue;
+                                    };
+
+                                    dropped_ref.store(false, Ordering::Release);
+                                    let mut wrote_header = false;
+                                    let mut resync = MkvClusterResync::default();
+                                    let mut disconnected = false;
+                                    loop {
+                                        if stop_fw.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        let chunk = match web_rx.recv_timeout(Duration::from_millis(200)) {
+                                            Ok(chunk) => chunk,
+                                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                                disconnected = true;
+                                                break;
+                                            }
+                                        };
+                                        if wrote_header && dropped_ref.swap(false, Ordering::AcqRel) {
+                                            break;
+                                        }
+                                        let Some(payload) = resync.push(&chunk) else {
+                                            continue;
+                                        };
+                                        if !wrote_header {
+                                            if fw_stdin.write_all(&header_bytes).is_err() {
+                                                break;
+                                            }
+                                            wrote_header = true;
+                                            dropped_ref.store(false, Ordering::Release);
+                                        }
+                                        if fw_stdin.write_all(&payload).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    drop(fw_stdin);
+                                    stop_child(Some(fw_proc));
+                                    if disconnected || stop_fw.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(500));
+                                }
+                            })
+                        });
+
+                        let mut splitter = MkvStreamSplitter::default();
+                        let mut header_published = false;
+                        let mut buf = [0_u8; 32768];
+                        while let Ok(n) = scrcpy_pipe.read(&mut buf) {
+                            if n == 0 || stop_tee.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if decoder_stdin.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            if let Some(chunk) = splitter.feed(&buf[..n]) {
+                                if !header_published
+                                    && let Some(hdr) = splitter.header()
+                                {
+                                    *shared_header
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some(hdr.to_vec());
+                                    header_published = true;
+                                }
+                                if web_tx.try_send(chunk).is_err() {
+                                    dropped_chunks.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                        drop(decoder_stdin);
+                        drop(web_tx);
+                        if let Some(t) = fw_thread {
+                            let _ = t.join();
+                        }
+                    });
+
+                    let pipe = BufReader::with_capacity(256 * 1024, raw_stdout);
+                    *ffmpeg_child
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decoder_child);
+                    Ok((pipe, Some(child)))
+                }
+                None => {
+                    let mut cmd = Command::new(&ffmpeg);
+                    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+                        .args(&input_args)
+                        .args([
+                            "-map",
+                            "0:v:0",
+                            "-an",
+                            "-vf",
+                            &frame_filter,
+                            "-pix_fmt",
+                            "rgb24",
+                            "-f",
+                            "rawvideo",
+                            "pipe:1",
+                        ])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
+
+                    let Ok(mut child) = cmd.spawn() else {
+                        return Err("Không khởi chạy được FFmpeg.".into());
+                    };
+                    let Some(raw_stdout) = child.stdout.take() else {
+                        stop_child(Some(child));
+                        return Err("Không mở được ống đọc hình FFmpeg.".into());
+                    };
+                    let pipe = BufReader::with_capacity(256 * 1024, raw_stdout);
+                    *ffmpeg_child
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
+                    Ok((pipe, None))
+                }
+            }
         };
 
         let (mut pipe, phone_proc) = if mode == "phone" {
@@ -697,6 +946,7 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
 
             frame_number += 1;
             let obs = WorkerObservation {
+                frame_number,
                 seen_at: started.elapsed().as_secs_f64(),
                 boxes: boxes.iter().map(|(&id, &b)| (id, b)).collect(),
                 signatures: sigs.into_iter().collect(),

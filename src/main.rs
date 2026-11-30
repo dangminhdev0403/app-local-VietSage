@@ -176,8 +176,8 @@ fn main() {
         viewport: ViewportBuilder::default()
             .with_title(window_title)
             .with_icon(Arc::new(vietsage_station::ui::theme::app_icon_data()))
-            .with_inner_size([1140.0, 660.0])
-            .with_min_inner_size([920.0, 560.0])
+            .with_inner_size([1180.0, 680.0])
+            .with_min_inner_size([980.0, 580.0])
             .with_visible(!is_silent),
         ..Default::default()
     };

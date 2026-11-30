@@ -3,15 +3,30 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, NaiveDate, Utc};
+use uuid::Uuid;
 
 use crate::camera::capture::CaptureSession;
-use crate::camera::geometry::{foot, Zone, HEIGHT, WIDTH};
+use crate::camera::geometry::{foot, CountingLine, Zone, HEIGHT, WIDTH};
 use crate::camera::outbox::CameraOutbox;
+use crate::camera::photos::{
+    daily_scope_key, hotel_local_date, PhotoContextStore, PhotoWriter, SavePhotoJob,
+};
+use crate::camera::profiles::CountingMode;
 
 pub type TrackObservation = (bool, Option<Vec<f32>>, (i32, i32));
 pub type ObservationMap = HashMap<i64, TrackObservation>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountEvent {
+    pub event_id: String,
+    pub occurred_at: DateTime<Utc>,
+    pub frame_number: u64,
+    pub delta: i64,
+    pub direction: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraState {
@@ -51,6 +66,8 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+pub const DEFAULT_APPEARANCE_RETENTION_SECONDS: f64 = 86_400.0; // 24 hours (1 day)
+
 #[derive(Debug, Clone)]
 pub struct SeenPerson {
     pub last_seen: f64,
@@ -64,11 +81,12 @@ pub struct AppearanceCounter {
     pub retention_seconds: f64,
     pub people: HashMap<i64, SeenPerson>,
     pub waiting: HashMap<i64, usize>,
+    pub active_date: Option<NaiveDate>,
 }
 
 impl Default for AppearanceCounter {
     fn default() -> Self {
-        Self::new(60.0)
+        Self::new(DEFAULT_APPEARANCE_RETENTION_SECONDS)
     }
 }
 
@@ -80,10 +98,30 @@ impl AppearanceCounter {
             retention_seconds,
             people: HashMap::new(),
             waiting: HashMap::new(),
+            active_date: None,
         }
     }
 
-    pub fn update(&mut self, now: f64, observations: &ObservationMap) {
+    /// Checks if local date of the hotel machine has rolled over to a new calendar day.
+    /// When date changes (midnight 00:00), refreshes tracked people for the new day.
+    pub fn check_date_rollover(&mut self, today: NaiveDate) -> bool {
+        match self.active_date {
+            Some(active) if active != today => {
+                self.people.clear();
+                self.waiting.clear();
+                self.active_date = Some(today);
+                true
+            }
+            None => {
+                self.active_date = Some(today);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub fn update(&mut self, frame_number: u64, now: f64, observations: &ObservationMap) -> Vec<CountEvent> {
+        self.check_date_rollover(chrono::Local::now().date_naive());
         self.people
             .retain(|_, p| now - p.last_seen <= self.retention_seconds);
         self.waiting.retain(|tid, _| {
@@ -101,6 +139,7 @@ impl AppearanceCounter {
         let mut tids: Vec<i64> = observations.keys().copied().collect();
         tids.sort_unstable();
         let active_ids: HashSet<i64> = observations.keys().copied().collect();
+        let mut events = Vec::new();
 
         for tid in tids {
             let (in_region, ref sig_opt, pos) = observations[&tid];
@@ -120,10 +159,17 @@ impl AppearanceCounter {
                 Some(existing) => existing,
                 None => {
                     self.total += 1;
+                    events.push(CountEvent {
+                        event_id: Uuid::new_v4().to_string(),
+                        occurred_at: Utc::now(),
+                        frame_number,
+                        delta: 1,
+                        direction: None,
+                    });
                     SeenPerson {
                         last_seen: now,
                         position: pos,
-                        signatures: Vec::with_capacity(3),
+                        signatures: Vec::with_capacity(5),
                     }
                 }
             };
@@ -131,6 +177,7 @@ impl AppearanceCounter {
             self.people.insert(tid, person);
             self.waiting.remove(&tid);
         }
+        events
     }
 
     fn match_person(
@@ -158,7 +205,7 @@ impl AppearanceCounter {
         }
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
         let (best_score, best_tid) = candidates[0];
-        if best_score >= 0.89 && (candidates.len() == 1 || best_score - candidates[1].0 >= 0.04) {
+        if best_score >= 0.82 && (candidates.len() == 1 || best_score - candidates[1].0 >= 0.04) {
             return Some(best_tid);
         }
 
@@ -191,7 +238,7 @@ impl AppearanceCounter {
             .iter()
             .map(|s| dot(sig, s))
             .fold(0.0_f32, f32::max);
-        if person.signatures.is_empty() || (person.signatures.len() < 3 && max_sim < 0.97) {
+        if person.signatures.is_empty() || (person.signatures.len() < 5 && max_sim < 0.96) {
             person.signatures.push(sig.to_vec());
         }
     }
@@ -254,7 +301,7 @@ impl PhonePresenceCounter {
         self.streak = 0;
     }
 
-    pub fn update(&mut self, now: f64, mut boxes: Vec<[i32; 4]>) {
+    pub fn update(&mut self, frame_number: u64, now: f64, mut boxes: Vec<[i32; 4]>) -> Vec<CountEvent> {
         if let Some(last) = self.last_seen
             && now - last >= self.retention_seconds
         {
@@ -273,20 +320,147 @@ impl PhonePresenceCounter {
         }
         if count <= self.peak {
             self.streak = 0;
-            return;
+            return Vec::new();
         }
         self.streak += 1;
+        let mut events = Vec::new();
         if self.streak >= 8 {
             self.total += 1;
             self.peak += 1;
             self.streak = 0;
+            events.push(CountEvent {
+                event_id: Uuid::new_v4().to_string(),
+                occurred_at: Utc::now(),
+                frame_number,
+                delta: 1,
+                direction: None,
+            });
         }
+        events
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CrossingTrack {
+    pub confirmed_side: i8,
+    pub last_seen: f64,
+    pub last_pos: (i32, i32),
+    pub crossed_in: bool,
+    pub crossed_out: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CrossingCounter {
+    pub total: i64,
+    pub in_count: i64,
+    pub out_count: i64,
+    pub retention_seconds: f64,
+    pub line: CountingLine,
+    pub tracks: HashMap<i64, CrossingTrack>,
+}
+
+impl CrossingCounter {
+    #[must_use]
+    pub fn new(line: CountingLine, retention_seconds: f64) -> Self {
+        Self {
+            total: 0,
+            in_count: 0,
+            out_count: 0,
+            retention_seconds,
+            line,
+            tracks: HashMap::new(),
+        }
+    }
+
+    pub fn clear_tracks(&mut self) {
+        self.tracks.clear();
+    }
+
+    pub fn update(
+        &mut self,
+        frame_number: u64,
+        now: f64,
+        observations: &ObservationMap,
+    ) -> Vec<CountEvent> {
+        self.tracks
+            .retain(|_, t| now - t.last_seen <= self.retention_seconds);
+
+        let mut events = Vec::new();
+
+        for (&tid, (in_region, _, pos)) in observations {
+            if !*in_region {
+                continue;
+            }
+            let side = self.line.side_of(*pos);
+            let track = self.tracks.entry(tid).or_insert_with(|| CrossingTrack {
+                confirmed_side: side,
+                last_seen: now,
+                last_pos: *pos,
+                crossed_in: false,
+                crossed_out: false,
+            });
+
+            track.last_seen = now;
+            track.last_pos = *pos;
+
+            if side == 0 {
+                continue;
+            }
+
+            if track.confirmed_side == 0 {
+                track.confirmed_side = side;
+                continue;
+            }
+
+            if side == track.confirmed_side {
+                continue;
+            }
+
+            if track.confirmed_side == -1 && side == 1 {
+                if !track.crossed_in {
+                    track.crossed_in = true;
+                    track.crossed_out = false;
+                    track.confirmed_side = 1;
+                    self.total += 1;
+                    self.in_count += 1;
+                    events.push(CountEvent {
+                        event_id: Uuid::new_v4().to_string(),
+                        occurred_at: Utc::now(),
+                        frame_number,
+                        delta: 1,
+                        direction: Some("IN".to_string()),
+                    });
+                } else {
+                    track.confirmed_side = 1;
+                }
+            } else if track.confirmed_side == 1 && side == -1 {
+                if !track.crossed_out {
+                    track.crossed_out = true;
+                    track.crossed_in = false;
+                    track.confirmed_side = -1;
+                    self.total += 1;
+                    self.out_count += 1;
+                    events.push(CountEvent {
+                        event_id: Uuid::new_v4().to_string(),
+                        occurred_at: Utc::now(),
+                        frame_number,
+                        delta: 1,
+                        direction: Some("OUT".to_string()),
+                    });
+                } else {
+                    track.confirmed_side = -1;
+                }
+            }
+        }
+
+        events
     }
 }
 
 pub enum CounterMode {
     Appearance(AppearanceCounter),
     Phone(PhonePresenceCounter),
+    Crossing(CrossingCounter),
 }
 
 impl CounterMode {
@@ -295,6 +469,7 @@ impl CounterMode {
         match self {
             Self::Appearance(c) => c.total,
             Self::Phone(c) => c.total,
+            Self::Crossing(c) => c.total,
         }
     }
 
@@ -302,6 +477,7 @@ impl CounterMode {
         match self {
             Self::Appearance(c) => c.total = v,
             Self::Phone(c) => c.total = v,
+            Self::Crossing(c) => c.total = v,
         }
     }
 
@@ -309,22 +485,38 @@ impl CounterMode {
         match self {
             Self::Appearance(c) => c.clear_tracks(),
             Self::Phone(c) => c.clear_tracks(),
+            Self::Crossing(c) => c.clear_tracks(),
         }
     }
 }
 
+const CAMERA_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+const CAMERA_LIVE_FRAME_TIMEOUT: Duration = Duration::from_secs(12);
+
 pub struct CameraRuntime {
     pub camera_id: String,
+    pub camera_name: String,
+    pub mode: String,
     pub outbox: Option<Arc<CameraOutbox>>,
+    pub hotel_id: Option<String>,
+    pub workstation_id: Option<String>,
+    pub photo_writer: Option<Arc<PhotoWriter>>,
+    pub photo_context_store: Option<Arc<PhotoContextStore>>,
+    pub counting_mode: CountingMode,
+    pub counting_line: Option<CountingLine>,
+    pub photo_capture_enabled: bool,
     pub session: Option<CaptureSession>,
     pub state: CameraState,
     pub message: String,
-    pub frame_bytes: Option<Vec<u8>>,
+    pub frame_bytes: Option<Arc<[u8]>>,
     pub frame_number: u64,
     pub boxes: HashMap<i64, [i32; 4]>,
     pub counter: CounterMode,
     pub phone_mode: bool,
     counting_state: Option<(Option<Zone>, bool)>,
+    frame_deadline: Option<Instant>,
+    daily_active_date: Option<String>,
+    daily_captured_scopes: HashMap<String, String>,
 }
 
 impl CameraRuntime {
@@ -332,7 +524,16 @@ impl CameraRuntime {
     pub fn new(camera_id: String, outbox: Option<Arc<CameraOutbox>>) -> Self {
         Self {
             camera_id,
+            camera_name: String::new(),
+            mode: String::new(),
             outbox,
+            hotel_id: None,
+            workstation_id: None,
+            photo_writer: None,
+            photo_context_store: None,
+            counting_mode: CountingMode::Appearance,
+            counting_line: None,
+            photo_capture_enabled: false,
             session: None,
             state: CameraState::Idle,
             message: String::new(),
@@ -342,6 +543,63 @@ impl CameraRuntime {
             counter: CounterMode::Appearance(AppearanceCounter::default()),
             phone_mode: false,
             counting_state: None,
+            frame_deadline: None,
+            daily_active_date: None,
+            daily_captured_scopes: HashMap::new(),
+        }
+    }
+
+    pub fn sync_daily_capture_state(&mut self) {
+        let now = Utc::now();
+        let confirmed_ctx = self
+            .photo_context_store
+            .as_ref()
+            .zip(self.hotel_id.as_deref())
+            .zip(self.workstation_id.as_deref())
+            .and_then(|((store, hid), wid)| {
+                store.get_confirmed_context(hid, wid, &self.camera_id, now)
+            });
+        let local_date = confirmed_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.local_date.as_deref())
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| hotel_local_date(now));
+        let scope_key = daily_scope_key(
+            confirmed_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.room.as_ref().map(|r| r.id.as_str())),
+            &self.camera_id,
+        );
+
+        if self.daily_active_date.as_deref() != Some(local_date.as_str()) {
+            self.daily_captured_scopes.clear();
+            self.daily_active_date = Some(local_date.clone());
+            self.counter.set_total(0);
+        }
+
+        let already_captured = confirmed_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.recorded_today)
+            || self
+                .daily_captured_scopes
+                .get(&scope_key)
+                .map(String::as_str)
+                == Some(local_date.as_str())
+            || (!self.camera_id.is_empty()
+                && self
+                    .outbox
+                    .as_ref()
+                    .zip(self.hotel_id.as_deref())
+                    .is_some_and(|(outbox, hid)| {
+                        outbox
+                            .has_daily_capture(hid, &scope_key, &self.camera_id, &local_date)
+                            .unwrap_or(false)
+                    }));
+
+        if already_captured {
+            self.daily_captured_scopes.insert(scope_key, local_date);
+            self.counter.set_total(1);
         }
     }
 
@@ -349,16 +607,18 @@ impl CameraRuntime {
         if self.session.is_some() {
             return;
         }
-        let is_phone = mode == "phone";
-        if is_phone != self.phone_mode {
-            self.counter = if is_phone {
-                CounterMode::Phone(PhonePresenceCounter::default())
-            } else {
-                CounterMode::Appearance(AppearanceCounter::default())
-            };
-            self.phone_mode = is_phone;
+        self.mode = mode.to_string();
+        self.phone_mode = mode == "phone";
+        if self.counting_mode == CountingMode::Crossing && self.counting_line.is_some() {
+            self.counter = CounterMode::Crossing(CrossingCounter::new(
+                self.counting_line.unwrap_or(CountingLine::new([0, 270], [960, 270], 1)),
+                60.0,
+            ));
+        } else {
+            self.counter = CounterMode::Appearance(AppearanceCounter::default());
         }
         self.clear_preview();
+        self.sync_daily_capture_state();
         self.counting_state = None;
 
         let mut session = CaptureSession::new(mode.to_string(), address.to_string(), None);
@@ -368,6 +628,7 @@ impl CameraRuntime {
             return;
         }
         self.session = Some(session);
+        self.frame_deadline = Some(Instant::now() + CAMERA_FIRST_FRAME_TIMEOUT);
         self.state = CameraState::Connecting;
         self.message = "Đang khởi động tiến trình nhận diện ONNX…".to_string();
     }
@@ -380,6 +641,7 @@ impl CameraRuntime {
             s.stop();
         }
         self.clear_preview();
+        self.frame_deadline = None;
         self.state = CameraState::Stopping;
         self.message = "Đang dừng camera…".to_string();
     }
@@ -404,38 +666,39 @@ impl CameraRuntime {
             self.drain_observations(region, paused || changed);
         }
 
-        let delta = self.counter.total() - total_before;
-        if delta > 0
-            && !self.camera_id.is_empty()
-            && let Some(ref outbox) = self.outbox
-        {
-            // INTENTIONAL: never interrupt live counting or CCCD scanner on transient local SQLite lock
-            let _ = outbox.enqueue(&self.camera_id, delta, Utc::now(), None, None);
-        }
-
         let mut new_frame = false;
-        if matches!(self.state, CameraState::Error | CameraState::Stopping) || finished {
-            self.clear_preview();
-            if finished {
-                self.session = None;
-                if self.state != CameraState::Error {
-                    self.state = CameraState::Idle;
-                    self.message = "Đã dừng. Bấm Bắt đầu để kết nối lại.".to_string();
-                }
+        if finished {
+            self.session = None;
+            self.frame_deadline = None;
+            if self.state == CameraState::Stopping {
+                self.state = CameraState::Idle;
+                self.message = "Đã dừng.".to_string();
+            } else if self.state != CameraState::Error {
+                self.state = CameraState::Error;
+                self.message = "Luồng camera đã dừng.".to_string();
             }
-        } else if let Some(frame) = self
-            .session
-            .as_ref()
-            .and_then(CaptureSession::take_latest_preview)
-        {
-            self.frame_number = frame.frame_number;
-            self.frame_bytes = Some(frame.rgb_bytes);
-            self.boxes = frame.boxes;
-            new_frame = true;
-            if self.state != CameraState::Live {
+        } else if matches!(self.state, CameraState::Connecting | CameraState::Live) {
+            if let Some(frame) = self.session.as_ref().and_then(CaptureSession::take_latest_preview) {
+                self.frame_number = frame.frame_number;
+                self.frame_bytes = Some(frame.rgb_bytes);
+                self.boxes = frame.boxes;
+                self.frame_deadline = Some(Instant::now() + CAMERA_LIVE_FRAME_TIMEOUT);
+                new_frame = true;
                 self.state = CameraState::Live;
                 self.message.clear();
+            } else if self.frame_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.state = CameraState::Error;
+                self.message = "Không nhận được hình từ camera.".to_string();
             }
+        }
+        if matches!(self.state, CameraState::Error | CameraState::Stopping) || finished {
+            self.clear_preview();
+        }
+        if self.state == CameraState::Error
+            && state_before != CameraState::Error
+            && let Some(session) = self.session.as_ref()
+        {
+            session.stop();
         }
 
         new_frame
@@ -493,9 +756,10 @@ impl CameraRuntime {
         if paused {
             return;
         }
-        for obs in obs_list {
+        for frame in obs_list {
+            let obs = frame.observation;
             let sig_map: HashMap<i64, Vec<f32>> = obs.signatures.into_iter().collect();
-            match &mut self.counter {
+            let events = match &mut self.counter {
                 CounterMode::Phone(counter) => {
                     let filtered: Vec<[i32; 4]> = obs
                         .boxes
@@ -509,7 +773,7 @@ impl CameraRuntime {
                         })
                         .map(|(_, b)| b)
                         .collect();
-                    counter.update(obs.seen_at, filtered);
+                    counter.update(obs.frame_number, obs.seen_at, filtered)
                 }
                 CounterMode::Appearance(counter) => {
                     let mut mapped = ObservationMap::with_capacity(obs.boxes.len());
@@ -518,15 +782,163 @@ impl CameraRuntime {
                         let in_region = region.is_none_or(|r| r.contains(pos.0, pos.1));
                         mapped.insert(tid, (in_region, sig_map.get(&tid).cloned(), pos));
                     }
-                    counter.update(obs.seen_at, &mapped);
+                    counter.update(obs.frame_number, obs.seen_at, &mapped)
+                }
+                CounterMode::Crossing(counter) => {
+                    let mut mapped = ObservationMap::with_capacity(obs.boxes.len());
+                    for (tid, b) in obs.boxes {
+                        let pos = foot(b);
+                        let in_region = region.is_none_or(|r| r.contains(pos.0, pos.1));
+                        mapped.insert(tid, (in_region, sig_map.get(&tid).cloned(), pos));
+                    }
+                    counter.update(obs.frame_number, obs.seen_at, &mapped)
+                }
+            };
+
+            self.handle_count_events(events, obs.frame_number, &frame.rgb_bytes);
+        }
+    }
+
+    /// Process detected count events with strict daily deduplication (max 1 capture & upload per room/camera per day).
+    /// Returns the number of newly recorded events (0 when deduplicated).
+    pub fn handle_count_events(
+        &mut self,
+        events: Vec<CountEvent>,
+        frame_number: u64,
+        rgb_bytes: &Arc<[u8]>,
+    ) -> usize {
+        let mut recorded = 0_usize;
+        for ev in events {
+            let confirmed_ctx = self
+                .photo_context_store
+                .as_ref()
+                .zip(self.hotel_id.as_deref())
+                .zip(self.workstation_id.as_deref())
+                .and_then(|((pc_store, hid), wid)| {
+                    pc_store.get_confirmed_context(hid, wid, &self.camera_id, Utc::now())
+                });
+
+            let local_date = confirmed_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.local_date.as_deref())
+                .filter(|d| !d.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| hotel_local_date(ev.occurred_at));
+
+            let scope_key = daily_scope_key(
+                confirmed_ctx
+                    .as_ref()
+                    .and_then(|ctx| ctx.room.as_ref().map(|r| r.id.as_str())),
+                &self.camera_id,
+            );
+
+            if self.daily_active_date.as_deref() != Some(local_date.as_str()) {
+                self.daily_captured_scopes.clear();
+                self.daily_active_date = Some(local_date.clone());
+                self.counter.set_total(0);
+            }
+
+            if confirmed_ctx.as_ref().is_some_and(|ctx| ctx.recorded_today) {
+                self.daily_captured_scopes
+                    .insert(scope_key.clone(), local_date.clone());
+                if !self.camera_id.is_empty()
+                    && let Some(ref outbox) = self.outbox
+                    && let Some(hotel_id) = self.hotel_id.as_deref()
+                {
+                    let _ = outbox.mark_daily_capture_recorded(
+                        hotel_id,
+                        &scope_key,
+                        &local_date,
+                        &self.camera_id,
+                        &ev.event_id,
+                        ev.occurred_at,
+                    );
+                }
+                self.counter.set_total(1);
+                continue;
+            }
+
+            if self
+                .daily_captured_scopes
+                .get(&scope_key)
+                .map(String::as_str)
+                == Some(local_date.as_str())
+            {
+                self.counter.set_total(1);
+                continue;
+            }
+
+            if !self.camera_id.is_empty()
+                && let Some(ref outbox) = self.outbox
+                && let Some(hotel_id) = self.hotel_id.as_deref()
+            {
+                match outbox.enqueue_daily_unique_for_hotel(
+                    hotel_id,
+                    &self.camera_id,
+                    &scope_key,
+                    &local_date,
+                    ev.delta,
+                    ev.occurred_at,
+                    Some(&ev.event_id),
+                    None,
+                    ev.direction.as_deref(),
+                ) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        self.daily_captured_scopes.insert(scope_key, local_date);
+                        self.counter.set_total(1);
+                        continue;
+                    }
+                    Err(_) => continue,
                 }
             }
+
+            self.daily_captured_scopes.insert(scope_key, local_date);
+            self.counter.set_total(1);
+            recorded += 1;
+
+            if self.mode != "demo"
+                && self.photo_capture_enabled
+                && ev.frame_number == frame_number
+                && let Some(ref writer) = self.photo_writer
+                && let Some(hid) = self.hotel_id.as_deref()
+                && let Some(confirmed_ctx) = confirmed_ctx
+            {
+                writer.submit(SavePhotoJob {
+                    event_id: ev.event_id,
+                    hotel_id: hid.to_string(),
+                    camera_id: self.camera_id.clone(),
+                    room: confirmed_ctx.room,
+                    camera_name: confirmed_ctx.camera_name,
+                    captured_at: ev.occurred_at,
+                    rgb_bytes: Arc::clone(rgb_bytes),
+                    width: WIDTH as u32,
+                    height: HEIGHT as u32,
+                });
+            }
         }
+        recorded
     }
 
     fn clear_preview(&mut self) {
         self.frame_bytes = None;
         self.boxes.clear();
         self.counter.clear_tracks();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_live_camera_reports_error_without_repainting_the_window() {
+        let mut camera = CameraRuntime::new("test".to_string(), None);
+        camera.session = Some(CaptureSession::new("rtsp".to_string(), String::new(), None));
+        camera.state = CameraState::Live;
+        camera.frame_deadline = Some(Instant::now());
+
+        assert!(camera.poll(None, false));
+        assert_eq!(camera.state, CameraState::Error);
     }
 }

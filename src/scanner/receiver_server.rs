@@ -26,7 +26,10 @@ use rand::Rng;
 use serde_json::{json, Map, Value};
 use url::Url;
 
+use crate::camera::inventory::CameraInventoryTracker;
+use crate::camera::live::{LiveAnswerSubmitter, LiveSessionManager};
 use crate::camera::outbox::CameraOutbox;
+use crate::camera::photos::{resolve_photos_root, PhotoContextStore, PhotoStore, PhotoWriter};
 use crate::scanner::account_client::{
     AccountClient, AccountCredentialStore, AccountInfo, AccountSettings, AccountSettingsStore,
 };
@@ -399,12 +402,18 @@ pub struct ScannerRuntime {
     pub push_store: Arc<SecurityPushStore>,
     pub push_server: Arc<SecurityPushServer>,
     pub camera_outbox: Arc<CameraOutbox>,
+    pub camera_inventory: Arc<CameraInventoryTracker>,
+    pub live_session_manager: Arc<LiveSessionManager>,
+    pub photo_store: Option<Arc<PhotoStore>>,
+    pub photo_context_store: Arc<PhotoContextStore>,
+    pub photo_writer: Option<Arc<PhotoWriter>>,
     pub account_store: Arc<AccountCredentialStore>,
     pub account_settings: Arc<AccountSettingsStore>,
     pub account_client: Arc<AccountClient>,
     pub headless_engine: Arc<HeadlessScannerEngine>,
     pub updater: Arc<UpdateManager>,
     camera_enabled: Arc<AtomicBool>,
+    camera_workstation_hotel: Mutex<Option<String>>,
     pending_command: Arc<Mutex<Option<ActiveCommand>>>,
     agent: Arc<Mutex<Option<Arc<WorkstationAgent>>>>,
     plugin_process: Arc<Mutex<Option<Child>>>,
@@ -571,6 +580,25 @@ impl ScannerRuntime {
             })
         };
         let updater = UpdateManager::new(updater_cfg);
+        let camera_inventory = Arc::new(CameraInventoryTracker::new());
+        let live_session_manager = Arc::new(LiveSessionManager::new(Some(Arc::clone(&camera_inventory))));
+        let photos_root = if test_origin.is_some() {
+            runtime_dir.join("test-camera-images")
+        } else {
+            resolve_photos_root()
+        };
+        let photo_store = match PhotoStore::new(&photos_root, runtime_dir.join("camera_photos.db")) {
+            Ok(store) => Some(Arc::new(store)),
+            Err(error) => {
+                eprintln!("Không khởi tạo được kho ảnh camera: {error}");
+                None
+            }
+        };
+        let photo_context_store = Arc::new(PhotoContextStore::new());
+        let photo_writer = photo_store.as_ref().map(|store| {
+            let _ = store.cleanup_expired_photos(chrono::Utc::now());
+            Arc::new(PhotoWriter::new(Arc::clone(store)))
+        });
 
         Ok(Arc::new(Self {
             runtime_dir,
@@ -581,12 +609,18 @@ impl ScannerRuntime {
             push_store,
             push_server,
             camera_outbox,
+            camera_inventory,
+            live_session_manager,
+            photo_store,
+            photo_context_store,
+            photo_writer,
             account_store,
             account_settings,
             account_client,
             headless_engine,
             updater,
             camera_enabled: Arc::new(AtomicBool::new(false)),
+            camera_workstation_hotel: Mutex::new(None),
             pending_command,
             agent,
             plugin_process,
@@ -609,11 +643,55 @@ impl ScannerRuntime {
         *lock_unpoisoned(&self.pending_command) = cmd.filter(|c| c.expires_at_ms > now_ms());
     }
 
-    fn workstation_store(&self) -> WorkstationCredentialStore {
+    #[must_use]
+    pub fn workstation_store(&self) -> WorkstationCredentialStore {
         WorkstationCredentialStore::new(
             self.runtime_dir.join("workstation.dpapi"),
             self.adapter.clone(),
         )
+    }
+
+    #[must_use]
+    pub fn camera_monitor_context(&self) -> (bool, Option<String>) {
+        let hotel_id = lock_unpoisoned(&self.camera_workstation_hotel).clone();
+        (self.camera_enabled.load(Ordering::Acquire), hotel_id)
+    }
+
+    #[must_use]
+    pub fn camera_monitor_context_full(&self) -> (bool, Option<String>, Option<String>) {
+        let hotel_id = lock_unpoisoned(&self.camera_workstation_hotel).clone();
+        let workstation_id = self.active_camera_enrollment().and_then(|e| e.workstation_id);
+        (self.camera_enabled.load(Ordering::Acquire), hotel_id, workstation_id)
+    }
+
+    #[must_use]
+    pub fn active_camera_enrollment(&self) -> Option<WorkstationEnrollment> {
+        let account = self.account_client.get_account_info()?;
+        let store = self.workstation_store();
+        self.load_valid_enrollment_for(&account, &store)
+    }
+
+    pub fn redeem_photo_ticket(
+        &self,
+        ticket: &str,
+    ) -> Result<(String, String), crate::scanner::workstation_client::ApiError> {
+        if let Some(agent) = lock_unpoisoned(&self.agent).clone() {
+            return agent.redeem_photo_ticket(ticket);
+        }
+        let base_url = self
+            .settings
+            .load_base_url()
+            .unwrap_or_else(|| self.account_client.base_url.clone());
+        let cred_store = Arc::new(self.workstation_store());
+        let agent = WorkstationAgent::new(
+            base_url.as_str(),
+            cred_store,
+            Arc::new(|_| {}),
+            Duration::from_secs(1),
+            None,
+            None,
+        );
+        agent.redeem_photo_ticket(ticket)
     }
 
     fn load_valid_enrollment_for(
@@ -727,6 +805,8 @@ impl ScannerRuntime {
         let (can_scanner, can_camera) = self.effective_features();
 
         self.headless_engine.set_enabled(logged_in && can_scanner);
+        *lock_unpoisoned(&self.camera_workstation_hotel) =
+            enrollment.as_ref().and_then(|enrollment| enrollment.hotel_id.clone());
         self.camera_enabled
             .store(logged_in && can_camera, Ordering::Release);
 
@@ -748,6 +828,7 @@ impl ScannerRuntime {
             }
             if !can_camera {
                 let _ = self.camera_outbox.clear_all_pending();
+                self.camera_inventory.reset();
             }
         }
 
@@ -778,10 +859,14 @@ impl ScannerRuntime {
         }
         self.headless_engine.set_enabled(false);
         self.camera_enabled.store(false, Ordering::Release);
+        *lock_unpoisoned(&self.camera_workstation_hotel) = None;
         self.receive_command(None);
         self.headless_engine.reset();
         self.workstation_store().clear();
         let _ = self.camera_outbox.clear_all_pending();
+        self.camera_inventory.reset();
+        self.photo_context_store.clear();
+        self.live_session_manager.close_all();
         self.push_store.clear_pending_events();
         *lock_unpoisoned(&self.workstation_flow) = None;
         *lock_unpoisoned(&self.workstation_bind_conflict) = None;
@@ -800,6 +885,8 @@ impl ScannerRuntime {
                 self.receive_command(None);
                 self.headless_engine.reset();
                 let _ = self.camera_outbox.clear_all_pending();
+                *lock_unpoisoned(&self.camera_workstation_hotel) = None;
+                self.camera_inventory.reset();
                 *lock_unpoisoned(&self.workstation_flow_error) = Some(
                     "Trạm đã bị ngắt kết nối hoặc thay thế từ VietSage.".to_string(),
                 );
@@ -846,7 +933,8 @@ impl ScannerRuntime {
                 thread::spawn(move || rt.handle_workstation_auth_rejected());
             }
         });
-        Arc::new(
+        let live_mgr = Arc::clone(&self.live_session_manager);
+        let agent = Arc::new(
             WorkstationAgent::new(
                 base_url,
                 cred_store,
@@ -861,8 +949,13 @@ impl ScannerRuntime {
                 Arc::clone(&self.camera_enabled),
                 on_features,
                 on_auth_rejected,
-            ),
-        )
+            )
+            .with_inventory_tracker(Some(Arc::clone(&self.camera_inventory)))
+            .with_live_session_manager(Some(Arc::clone(&live_mgr)))
+            .with_photo_context_store(Some(Arc::clone(&self.photo_context_store))),
+        );
+        live_mgr.set_submitter(Arc::clone(&agent) as Arc<dyn LiveAnswerSubmitter>);
+        agent
     }
 
     pub fn start_agent(
@@ -1132,6 +1225,7 @@ impl ScannerRuntime {
                 clear_disconnect_marker(&self.runtime_dir);
                 let _ = self.camera_outbox.clear_other_hotels(&bound.hotel_id);
                 self.push_store.clear_pending_for_other_hotels(&bound.hotel_id);
+                self.camera_inventory.mark_dirty();
                 self.sync_runtime_with_entitlements();
                 Ok(json!({
                     "paired": true,
@@ -1521,6 +1615,7 @@ impl ScannerRuntime {
             target_agent.stop();
             *lock_unpoisoned(&self.agent) = None;
             let _ = self.camera_outbox.clear_all_pending();
+            self.live_session_manager.close_all();
             self.push_store.clear_pending_events();
             self.sync_runtime_with_entitlements();
         } else if existing_agent.is_none() {
@@ -1588,6 +1683,10 @@ impl ScannerRuntime {
             .route("/api/account/logout", post(post_account_logout))
             .route("/api/app/update/status", get(get_app_update_status))
             .route("/api/app/update/check", post(post_app_update_check))
+            .route(
+                "/api/camera/event-photo",
+                post(post_camera_event_photo).options(options_camera_event_photo),
+            )
             .route("/api/device/enroll", post(post_removed_mock))
             .route("/api/mock-event", post(post_removed_mock))
             .fallback(any_not_found)
@@ -2507,4 +2606,202 @@ async fn any_not_found(State(st): State<Arc<ScannerRuntime>>, headers: HeaderMap
         &json!({ "error": "Không tìm thấy chức năng này." }),
         StatusCode::NOT_FOUND,
     )
+}
+
+fn is_allowed_origin(origin: &str, configured_base: &str) -> bool {
+    let origin_clean = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    if origin_clean.is_empty() {
+        return false;
+    }
+    let Ok(base_url) = Url::parse(configured_base) else {
+        return false;
+    };
+    let configured_origin = base_url.origin().ascii_serialization().to_ascii_lowercase();
+    if origin_clean == configured_origin {
+        return true;
+    }
+
+    if (is_local_dev_mode() || is_local_dev_host(base_url.host_str().unwrap_or("")))
+        && (origin_clean == "https://vietsage.localhost"
+            || origin_clean == "http://localhost:3000"
+            || origin_clean == "http://127.0.0.1:3000"
+            || origin_clean.starts_with("https://vietsage.localhost:"))
+    {
+        return true;
+    }
+    false
+}
+
+async fn options_camera_event_photo(
+    State(st): State<Arc<ScannerRuntime>>,
+    headers: HeaderMap,
+) -> Response {
+    let origin = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let configured_base = st
+        .settings
+        .load_base_url()
+        .unwrap_or_else(|| st.account_client.base_url.clone());
+
+    if !is_allowed_origin(origin, &configured_base) {
+        return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+    }
+
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        "access-control-allow-origin",
+        HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
+    );
+    h.insert(
+        "access-control-allow-methods",
+        HeaderValue::from_static("POST, OPTIONS"),
+    );
+    h.insert(
+        "access-control-allow-headers",
+        HeaderValue::from_static("content-type, authorization, accept"),
+    );
+    h.insert(
+        "access-control-max-age",
+        HeaderValue::from_static("86400"),
+    );
+    if headers
+        .get("access-control-request-private-network")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        h.insert(
+            "access-control-allow-private-network",
+            HeaderValue::from_static("true"),
+        );
+    }
+    h.insert("vary", HeaderValue::from_static("Origin"));
+    resp
+}
+
+async fn post_camera_event_photo(
+    State(st): State<Arc<ScannerRuntime>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let origin = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let configured_base = st
+        .settings
+        .load_base_url()
+        .unwrap_or_else(|| st.account_client.base_url.clone());
+
+    if !is_allowed_origin(origin, &configured_base) {
+        return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+    }
+
+    if body.is_empty() || body.len() > 65536 {
+        let mut resp = (StatusCode::BAD_REQUEST, "Payload quá lớn hoặc rỗng").into_response();
+        resp.headers_mut().insert(
+            "access-control-allow-origin",
+            HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
+        );
+        resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+        return resp;
+    }
+
+    let val: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            let mut resp = (StatusCode::BAD_REQUEST, "JSON không hợp lệ").into_response();
+            resp.headers_mut().insert(
+                "access-control-allow-origin",
+                HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
+            );
+            resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+            return resp;
+        }
+    };
+
+    let Some(obj) = val.as_object() else {
+        let mut resp = (StatusCode::BAD_REQUEST, "JSON phải là object").into_response();
+        resp.headers_mut().insert(
+            "access-control-allow-origin",
+            HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
+        );
+        resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+        return resp;
+    };
+
+    if obj.contains_key("path")
+        || obj.contains_key("filePath")
+        || obj.contains_key("file_path")
+        || obj.contains_key("filename")
+    {
+        let mut resp = (StatusCode::BAD_REQUEST, "Không chấp nhận đường dẫn tệp").into_response();
+        resp.headers_mut().insert(
+            "access-control-allow-origin",
+            HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
+        );
+        resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+        return resp;
+    }
+
+    let ticket = match obj.get("ticket").and_then(Value::as_str) {
+        Some(t) if !t.trim().is_empty() => t.trim(),
+        _ => {
+            let mut resp = (StatusCode::BAD_REQUEST, "Thiếu ticket").into_response();
+            resp.headers_mut().insert(
+                "access-control-allow-origin",
+                HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
+            );
+            resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+            return resp;
+        }
+    };
+
+    let ticket = ticket.to_owned();
+    let photo = tokio::task::spawn_blocking(move || {
+        let enrollment = st.active_camera_enrollment().ok_or(StatusCode::FORBIDDEN)?;
+        let (hotel_id, event_id) = st
+            .redeem_photo_ticket(&ticket)
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        let current = st.active_camera_enrollment().ok_or(StatusCode::FORBIDDEN)?;
+        if current.token != enrollment.token || current.hotel_id.as_deref() != Some(hotel_id.as_str()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        st.photo_store.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .resolve_photo(&hotel_id, &event_id)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+
+    let mut response = match photo {
+        Ok(Ok(Some(jpeg_bytes))) => {
+            let mut resp = jpeg_bytes.into_response();
+            resp.headers_mut()
+                .insert("content-type", HeaderValue::from_static("image/jpeg"));
+            resp
+        }
+        Ok(Ok(None)) => json_response(
+            &json!({ "error": "Ảnh không còn trên trạm" }),
+            StatusCode::NOT_FOUND,
+        ),
+        Ok(Err(StatusCode::FORBIDDEN)) => json_response(
+            &json!({ "error": "Vé xem ảnh không hợp lệ hoặc đã hết hạn" }),
+            StatusCode::FORBIDDEN,
+        ),
+        _ => json_response(
+            &json!({ "error": "Trạm tạm thời không đọc được ảnh" }),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    };
+    let h = response.headers_mut();
+    h.insert("cache-control", HeaderValue::from_static("no-store"));
+    if let Ok(origin) = HeaderValue::from_str(origin) {
+        h.insert("access-control-allow-origin", origin);
+    }
+    h.insert("vary", HeaderValue::from_static("Origin"));
+    response
 }

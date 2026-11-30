@@ -1,7 +1,10 @@
 pub mod capture;
 pub mod detector;
 pub mod geometry;
+pub mod inventory;
+pub mod live;
 pub mod outbox;
+pub mod photos;
 pub mod profiles;
 pub mod relay;
 pub mod runtime;

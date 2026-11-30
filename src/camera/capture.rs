@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use regex::Regex;
 
+use crate::camera::geometry::{HEIGHT, WIDTH};
 use crate::camera::worker::{
     rtsp_input_args, which_program, WorkerEvent, WorkerObservation, TAG_EVENT, TAG_OBSERVATION,
     TAG_PREVIEW,
@@ -27,7 +28,7 @@ static RTSP_STATUS_RE: LazyLock<Regex> = LazyLock::new(|| {
 #[derive(Debug, Clone)]
 pub struct PreviewFrame {
     pub frame_number: u64,
-    pub rgb_bytes: Vec<u8>,
+    pub rgb_bytes: Arc<[u8]>,
     pub boxes: HashMap<i64, [i32; 4]>,
 }
 
@@ -151,13 +152,31 @@ pub fn probe_rtsp(url: &str) -> (bool, String) {
     )
 }
 
+const COUNT_FRAME_QUEUE: usize = 32;
+
+pub struct CountFrame {
+    pub observation: WorkerObservation,
+    pub rgb_bytes: Arc<[u8]>,
+}
+
+fn pair_observation(
+    pending: &mut Option<WorkerObservation>,
+    preview: &PreviewFrame,
+) -> Option<CountFrame> {
+    let observation = pending.take()?;
+    (observation.frame_number == preview.frame_number).then(|| CountFrame {
+        observation,
+        rgb_bytes: Arc::clone(&preview.rgb_bytes),
+    })
+}
+
 pub struct CaptureSession {
     pub mode: String,
     pub address: String,
     pub model_path: Option<String>,
-    pub latest: Arc<Mutex<Option<PreviewFrame>>>,
-    obs_rx: Receiver<WorkerObservation>,
-    obs_tx: Option<SyncSender<WorkerObservation>>,
+    latest: Arc<Mutex<Option<PreviewFrame>>>,
+    obs_rx: Receiver<CountFrame>,
+    obs_tx: Option<SyncSender<CountFrame>>,
     events_rx: Receiver<WorkerEvent>,
     events_tx: Option<mpsc::Sender<WorkerEvent>>,
     ending: Arc<AtomicBool>,
@@ -169,7 +188,7 @@ pub struct CaptureSession {
 impl CaptureSession {
     #[must_use]
     pub fn new(mode: String, address: String, model_path: Option<String>) -> Self {
-        let (obs_tx, obs_rx) = mpsc::sync_channel(300);
+        let (obs_tx, obs_rx) = mpsc::sync_channel(COUNT_FRAME_QUEUE);
         let (events_tx, events_rx) = mpsc::channel();
         Self {
             mode,
@@ -247,6 +266,7 @@ impl CaptureSession {
             let mut stdout = BufReader::with_capacity(256 * 1024, raw_stdout);
             let mut header = [0_u8; 5];
             let mut payload = Vec::with_capacity(12 + 4096 + 960 * 540 * 3);
+            let mut pending_observation = None;
 
             while stdout.read_exact(&mut header).is_ok() {
                 let tag = header[0];
@@ -265,16 +285,7 @@ impl CaptureSession {
                         }
                     }
                     TAG_OBSERVATION => {
-                        if let Ok(obs) = serde_json::from_slice::<WorkerObservation>(&payload)
-                            && obs_tx.try_send(obs).is_err()
-                            && !ending.load(Ordering::Relaxed)
-                        {
-                            let _ = events_tx.send(WorkerEvent {
-                                kind: "error".to_string(),
-                                message: "Bộ đếm không xử lý kịp hình. Hãy dừng rồi kết nối lại."
-                                    .to_string(),
-                            });
-                        }
+                        pending_observation = serde_json::from_slice(&payload).ok();
                     }
                     TAG_PREVIEW if payload.len() >= 12 => {
                         let (Ok(frame_arr), Ok(blen_arr)) = (
@@ -285,20 +296,29 @@ impl CaptureSession {
                         };
                         let frame_number = u64::from_le_bytes(frame_arr);
                         let boxes_len = u32::from_le_bytes(blen_arr) as usize;
-                        if payload.len() >= 12 + boxes_len {
+                        if payload.len() == 12 + boxes_len + (WIDTH * HEIGHT * 3) as usize {
                             let boxes_vec: Vec<(i64, [i32; 4])> =
                                 serde_json::from_slice(&payload[12..12 + boxes_len])
                                     .unwrap_or_default();
                             let boxes: HashMap<i64, [i32; 4]> = boxes_vec.into_iter().collect();
-                            let rgb_bytes = payload[12 + boxes_len..].to_vec();
-                            let mut slot = latest
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            *slot = Some(PreviewFrame {
+                            let preview = PreviewFrame {
                                 frame_number,
-                                rgb_bytes,
+                                rgb_bytes: Arc::from(&payload[12 + boxes_len..]),
                                 boxes,
-                            });
+                            };
+                            if let Some(frame) = pair_observation(&mut pending_observation, &preview)
+                                && matches!(obs_tx.try_send(frame), Err(TrySendError::Full(_)))
+                                && !ending.load(Ordering::Relaxed)
+                            {
+                                let _ = events_tx.send(WorkerEvent {
+                                    kind: "error".to_string(),
+                                    message: "Bộ đếm không xử lý kịp hình. Hãy dừng rồi kết nối lại."
+                                        .to_string(),
+                                });
+                            }
+                            *latest
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(preview);
                         }
                     }
                     _ => {}
@@ -328,7 +348,7 @@ impl CaptureSession {
         self.events_rx.try_recv().ok()
     }
 
-    pub fn try_recv_observation(&self) -> Option<WorkerObservation> {
+    pub fn try_recv_observation(&self) -> Option<CountFrame> {
         self.obs_rx.try_recv().ok()
     }
 
@@ -373,5 +393,37 @@ impl CaptureSession {
                 let _ = c.wait();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counting_retains_the_matching_frame_even_after_preview_advances() {
+        let observation = |frame_number| WorkerObservation {
+            frame_number,
+            seen_at: 1.0,
+            boxes: Vec::new(),
+            signatures: Vec::new(),
+        };
+        let preview = |frame_number, pixel| PreviewFrame {
+            frame_number,
+            rgb_bytes: Arc::from([pixel; 3]),
+            boxes: HashMap::new(),
+        };
+        let mut pending = Some(observation(20));
+        let original = preview(20, 20);
+        let Some(count) = pair_observation(&mut pending, &original) else {
+            panic!("matching observation must have a count frame");
+        };
+        assert!(Arc::ptr_eq(&count.rgb_bytes, &original.rgb_bytes));
+        drop(original);
+        let newer = preview(99, 99);
+        assert!(pair_observation(&mut pending, &newer).is_none());
+        assert!(pair_observation(&mut Some(observation(21)), &newer).is_none());
+        assert_eq!(count.observation.frame_number, 20);
+        assert_eq!(count.rgb_bytes.as_ref(), &[20; 3]);
     }
 }

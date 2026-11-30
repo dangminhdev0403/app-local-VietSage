@@ -9,15 +9,29 @@ use std::sync::LazyLock;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use url::Url;
 use uuid::Uuid;
 
-use crate::camera::geometry::{Zone, HEIGHT, WIDTH};
+use crate::camera::geometry::{CountingLine, Zone, HEIGHT, WIDTH};
 use crate::scanner::local_secrets::{dpapi_protect, dpapi_unprotect};
 use crate::scanner::local_storage::atomic_write_text;
 
 pub const FORMAT_VERSION: i64 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CountingMode {
+    #[default]
+    Appearance,
+    Crossing,
+}
+
+// Compatibility identifiers used only when reading configurations from previous releases.
+const RETIRED_WINDOW_MODE: &str = "ezviz";
+const LEGACY_WINDOW_SOURCE: &str = "EZVIZ Studio · từ xa";
+const LEGACY_DEFAULT_RELAY_STREAM: &str = "ezviz_c6n";
 
 #[expect(clippy::expect_used, reason = "compile-time constant regex literal")]
 static STREAM_RE: LazyLock<Regex> =
@@ -54,6 +68,17 @@ pub struct CameraProfile {
     pub stream: String,
     pub zones: Option<(Zone, Zone)>,
     pub region: Option<Zone>,
+    pub enabled: bool,
+    pub counting_mode: CountingMode,
+    pub counting_line: Option<CountingLine>,
+    pub photo_capture_enabled: bool,
+}
+
+impl CameraProfile {
+    #[must_use]
+    pub fn needs_rtsp_url(&self) -> bool {
+        self.mode == "rtsp_direct" && self.stream.is_empty()
+    }
 }
 
 #[must_use]
@@ -210,14 +235,16 @@ fn read_profile(val: &Value) -> Result<CameraProfile, String> {
     let id = obj
         .get("id")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Thiếu mã camera.".to_string())?
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+        .ok_or_else(|| "Mã camera không hợp lệ hoặc vượt quá 80 ký tự.".to_string())?
         .to_string();
     let name = obj
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Thiếu tên camera hoặc khu vực không hợp lệ.".to_string())?
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 120)
+        .ok_or_else(|| "Tên camera không hợp lệ hoặc vượt quá 120 ký tự.".to_string())?
         .to_string();
     let area = match obj.get("area") {
         None => String::new(),
@@ -229,9 +256,8 @@ fn read_profile(val: &Value) -> Result<CameraProfile, String> {
     let mode = obj
         .get("mode")
         .and_then(Value::as_str)
-        .filter(|m| matches!(*m, "ezviz" | "rtsp" | "demo" | "rtsp_direct" | "phone"))
-        .ok_or_else(|| "Nguồn camera không được hỗ trợ.".to_string())?
-        .to_string();
+        .filter(|m| matches!(*m, RETIRED_WINDOW_MODE | "rtsp" | "demo" | "rtsp_direct" | "phone"))
+        .ok_or_else(|| "Nguồn camera không được hỗ trợ.".to_string())?;
     let mut stream = match obj.get("stream") {
         None => String::new(),
         Some(v) => v
@@ -245,19 +271,43 @@ fn read_profile(val: &Value) -> Result<CameraProfile, String> {
     if mode != "rtsp" && !stream.is_empty() {
         return Err("Trường tên luồng chỉ áp dụng cho go2rtc.".to_string());
     }
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     if mode == "rtsp_direct" {
-        stream = read_direct_stream(obj.get("protected_stream"))?;
+        let protected_stream = obj.get("protected_stream");
+        if enabled || protected_stream.is_some() {
+            stream = read_direct_stream(protected_stream)?;
+        }
     }
     let zones = read_zones(obj.get("zones"))?;
     let region = read_region(obj.get("region"))?;
+    let counting_mode = match obj.get("counting_mode").and_then(Value::as_str) {
+        Some("crossing") => CountingMode::Crossing,
+        _ => CountingMode::Appearance,
+    };
+    let counting_line = obj
+        .get("counting_line")
+        .and_then(|v| serde_json::from_value::<CountingLine>(v.clone()).ok());
+    let photo_capture_enabled = obj
+        .get("photo_capture_enabled")
+        .or_else(|| obj.get("photoCaptureEnabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (mode, enabled) = match mode {
+        RETIRED_WINDOW_MODE => ("rtsp_direct", false),
+        _ => (mode, enabled),
+    };
     Ok(CameraProfile {
         id,
         name,
         area,
-        mode,
+        mode: mode.to_string(),
         stream,
         zones,
         region,
+        enabled,
+        counting_mode,
+        counting_line,
+        photo_capture_enabled,
     })
 }
 
@@ -289,9 +339,9 @@ fn read_legacy(data: &Map<String, Value>) -> Result<Vec<CameraProfile>, String> 
     let source = data
         .get("source")
         .and_then(Value::as_str)
-        .unwrap_or("EZVIZ Studio · từ xa");
+        .unwrap_or(LEGACY_WINDOW_SOURCE);
     let active_mode = match source {
-        "EZVIZ Studio · từ xa" => "ezviz",
+        LEGACY_WINDOW_SOURCE => RETIRED_WINDOW_MODE,
         "RTSP · go2rtc nội bộ" => "rtsp",
         "Video mẫu" => "demo",
         _ => return Err("Nguồn camera trong cấu hình cũ không hợp lệ.".to_string()),
@@ -299,7 +349,7 @@ fn read_legacy(data: &Map<String, Value>) -> Result<Vec<CameraProfile>, String> 
     let stream = data
         .get("stream")
         .and_then(Value::as_str)
-        .unwrap_or("ezviz_c6n");
+        .unwrap_or(LEGACY_DEFAULT_RELAY_STREAM);
     if active_mode == "rtsp" && !validate_stream(stream) {
         return Err("Tên luồng go2rtc trong cấu hình cũ không hợp lệ.".to_string());
     }
@@ -329,7 +379,7 @@ fn read_legacy(data: &Map<String, Value>) -> Result<Vec<CameraProfile>, String> 
             Some((m, s)) => (m, Some(s)),
             None => (key.as_str(), None),
         };
-        if !matches!(mode, "ezviz" | "rtsp" | "demo") {
+        if !matches!(mode, RETIRED_WINDOW_MODE | "rtsp" | "demo") {
             return Err("Nguồn vùng đếm trong cấu hình cũ không hợp lệ.".to_string());
         }
         if mode == "rtsp" && !stream_val.is_some_and(validate_stream) {
@@ -339,10 +389,10 @@ fn read_legacy(data: &Map<String, Value>) -> Result<Vec<CameraProfile>, String> 
             return Err("Nguồn vùng đếm trong cấu hình cũ không hợp lệ.".to_string());
         }
         let s_str = stream_val.unwrap_or("").to_string();
-        let name = match mode {
-            "rtsp" => s_str.clone(),
-            "ezviz" => "Camera EZVIZ".to_string(),
-            _ => "Video mẫu".to_string(),
+        let (name, mode, enabled) = match mode {
+            "rtsp" => (s_str.clone(), "rtsp", true),
+            RETIRED_WINDOW_MODE => ("Camera".to_string(), "rtsp_direct", false),
+            _ => ("Video mẫu".to_string(), "demo", true),
         };
         let cam_id = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
@@ -359,6 +409,10 @@ fn read_legacy(data: &Map<String, Value>) -> Result<Vec<CameraProfile>, String> 
             stream: s_str,
             zones,
             region: None,
+            enabled,
+            counting_mode: CountingMode::Appearance,
+            counting_line: None,
+            photo_capture_enabled: false,
         });
     }
     Ok(profiles)
@@ -416,8 +470,21 @@ pub fn save_profiles(path: &Path, profiles: &[CameraProfile]) -> Result<(), Stri
         );
         map.insert("zones".to_string(), zones_val);
         map.insert("region".to_string(), region_val);
+        map.insert("enabled".to_string(), Value::Bool(profile.enabled));
+        map.insert(
+            "counting_mode".to_string(),
+            json!(profile.counting_mode),
+        );
+        map.insert(
+            "counting_line".to_string(),
+            json!(profile.counting_line),
+        );
+        map.insert(
+            "photo_capture_enabled".to_string(),
+            Value::Bool(profile.photo_capture_enabled),
+        );
 
-        if profile.mode == "rtsp_direct" {
+        if profile.mode == "rtsp_direct" && (profile.enabled || !profile.needs_rtsp_url()) {
             if !validate_rtsp_url(&profile.stream) {
                 return Err("Địa chỉ RTSP trực tiếp không hợp lệ.".to_string());
             }

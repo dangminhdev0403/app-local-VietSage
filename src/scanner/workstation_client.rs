@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use reqwest::blocking::Client;
@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use url::Url;
 
+use crate::camera::inventory::CameraInventoryTracker;
+use crate::camera::live::{LiveAnswerSubmitter, LiveCameraSessionItem, LiveSessionManager};
 use crate::camera::outbox::CameraOutbox;
 use crate::scanner::headless_scanner::{ActiveCommand, ScanSubmitter};
 use crate::scanner::local_secrets::{DpapiAdapter, RealDpapiAdapter};
@@ -494,6 +496,9 @@ pub struct WorkstationAgent {
     interval: Duration,
     event_store: Option<Arc<SecurityPushStore>>,
     camera_outbox: Option<Arc<CameraOutbox>>,
+    inventory_tracker: Option<Arc<CameraInventoryTracker>>,
+    live_session_manager: Option<Arc<LiveSessionManager>>,
+    pub photo_context_store: Option<Arc<crate::camera::photos::PhotoContextStore>>,
     stop_flag: Arc<AtomicBool>,
     revocation_lock: Mutex<()>,
     state: Mutex<AgentState>,
@@ -518,6 +523,9 @@ impl WorkstationAgent {
             interval,
             event_store,
             camera_outbox,
+            inventory_tracker: None,
+            live_session_manager: None,
+            photo_context_store: None,
             stop_flag: Arc::new(AtomicBool::new(false)),
             revocation_lock: Mutex::new(()),
             state: Mutex::new(AgentState {
@@ -525,6 +533,14 @@ impl WorkstationAgent {
                 last_auth_error: None,
             }),
         }
+    }
+
+    pub fn with_photo_context_store(
+        mut self,
+        photo_context_store: Option<Arc<crate::camera::photos::PhotoContextStore>>,
+    ) -> Self {
+        self.photo_context_store = photo_context_store;
+        self
     }
 
     pub fn with_entitlement_hooks(
@@ -536,6 +552,22 @@ impl WorkstationAgent {
         self.camera_enabled = camera_enabled;
         self.on_features = Some(on_features);
         self.on_auth_rejected = Some(on_auth_rejected);
+        self
+    }
+
+    pub fn with_inventory_tracker(
+        mut self,
+        inventory_tracker: Option<Arc<CameraInventoryTracker>>,
+    ) -> Self {
+        self.inventory_tracker = inventory_tracker;
+        self
+    }
+
+    pub fn with_live_session_manager(
+        mut self,
+        live_session_manager: Option<Arc<LiveSessionManager>>,
+    ) -> Self {
+        self.live_session_manager = live_session_manager;
         self
     }
 
@@ -615,6 +647,12 @@ impl WorkstationAgent {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.set_status("disconnected", None);
+        if let Some(ref tracker) = self.inventory_tracker {
+            tracker.reset();
+        }
+        if let Some(ref live_mgr) = self.live_session_manager {
+            live_mgr.close_all();
+        }
         if self.credential_store.load().is_none() {
             self.credential_store.clear();
             return DisconnectResult {
@@ -746,27 +784,153 @@ impl WorkstationAgent {
                 })
             });
             (self.on_command)(cmd);
+
+            if let Some(sessions_val) = resp.get("liveCameraSessions") {
+                if let Ok(sessions) =
+                    serde_json::from_value::<Vec<LiveCameraSessionItem>>(sessions_val.clone())
+                {
+                    if let Some(ref mgr) = self.live_session_manager {
+                        mgr.handle_sessions(sessions, token, Utc::now());
+                    }
+                }
+            } else if let Some(ref mgr) = self.live_session_manager {
+                mgr.handle_sessions(Vec::new(), token, Utc::now());
+            }
         }
         Ok(())
     }
 
-    pub fn upload_camera_events(
+    pub fn submit_live_answer(
         &self,
+        session_id: &str,
+        token: &str,
+        answer_sdp: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let payload = if let Some(sdp) = answer_sdp {
+            json!({ "answerSdp": sdp })
+        } else if let Some(code) = error_code {
+            json!({ "errorCode": code })
+        } else {
+            return Err(ApiError::value("Phải cung cấp answerSdp hoặc errorCode"));
+        };
+        request_json(
+            &format!(
+                "{}/api/camera-live/station/sessions/{session_id}/answer",
+                self.base_url
+            ),
+            "POST",
+            Some(token),
+            Some(&payload),
+            10.0,
+        )
+    }
+
+    fn upload_camera_events(
+        &self,
+        token: &str,
         events: &[Value],
         timeout_secs: f64,
     ) -> Result<Value, ApiError> {
-        let token = self
-            .credential_store
-            .load()
-            .filter(|_| !self.credential_store.is_disabled())
-            .ok_or_else(|| ApiError::value("Trạm chưa ghép nối VietSage"))?;
         request_json(
             &format!("{}/api/camera-events/batch", self.base_url),
             "POST",
-            Some(&token),
+            Some(token),
             Some(&json!({ "events": events })),
             timeout_secs,
         )
+    }
+
+    pub fn sync_camera_inventory(&self, now: Instant) -> Result<bool, ApiError> {
+        let Some(ref tracker) = self.inventory_tracker else {
+            return Ok(false);
+        };
+        if !tracker.should_sync(now) {
+            return Ok(false);
+        }
+        let Some(token) = self.active_camera_enrollment().and_then(|enrollment| enrollment.token) else {
+            tracker.reset();
+            return Ok(false);
+        };
+        let Some(payload) = tracker.begin_sync() else {
+            return Ok(false);
+        };
+
+        let body = serde_json::to_value(&payload).map_err(|e| {
+            tracker.cancel_sync();
+            ApiError::value(format!("Lỗi đóng gói danh sách camera: {e}"))
+        })?;
+
+        let upload = request_json(
+            &format!("{}/api/camera-inventory/sync", self.base_url),
+            "POST",
+            Some(&token),
+            Some(&body),
+            10.0,
+        );
+        if !self.is_current_camera_token(&token) {
+            tracker.cancel_sync();
+            tracker.reset();
+            return Ok(false);
+        }
+        match upload {
+            Ok(resp_val) => {
+                tracker.record_success(payload.cameras, now);
+                if let Some(contexts_val) = resp_val.get("photoContexts") {
+                    if let Ok(contexts) = serde_json::from_value::<Vec<crate::camera::photos::PhotoContext>>(contexts_val.clone()) {
+                        let enrollment = self.active_camera_enrollment().unwrap_or_default();
+                        if let (Some(hid), Some(wid)) = (&enrollment.hotel_id, &enrollment.workstation_id) {
+                            if let Some(ref store) = self.photo_context_store {
+                                store.update(hid, wid, contexts);
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                tracker.record_failure(now);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn redeem_photo_ticket(&self, ticket: &str) -> Result<(String, String), ApiError> {
+        let token = self
+            .active_camera_enrollment()
+            .and_then(|e| e.token)
+            .ok_or_else(|| ApiError::http(401, "Trạm chưa được kết nối hoặc đã bị vô hiệu"))?;
+
+        let body = json!({ "ticket": ticket });
+        let resp = request_json(
+            &format!("{}/api/camera-events/photo-tickets/redeem", self.base_url),
+            "POST",
+            Some(&token),
+            Some(&body),
+            10.0,
+        )?;
+
+        let hotel_id = resp
+            .get("hotelId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::value("Thiếu hotelId trong phản hồi xác thực vé ảnh"))?
+            .to_string();
+        let event_id = resp
+            .get("eventId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::value("Thiếu eventId trong phản hồi xác thực vé ảnh"))?
+            .to_string();
+
+        Ok((hotel_id, event_id))
+    }
+
+    fn active_camera_enrollment(&self) -> Option<WorkstationEnrollment> {
+        self.credential_store.load_enrollment()
+            .filter(|enrollment| !enrollment.disabled && !enrollment.pending_revocation)
+    }
+
+    fn is_current_camera_token(&self, token: &str) -> bool {
+        self.active_camera_enrollment().is_some_and(|enrollment| enrollment.token.as_deref() == Some(token))
     }
 
     pub fn drain_events(&self) -> Result<(), ApiError> {
@@ -790,18 +954,36 @@ impl WorkstationAgent {
         let Some(ref outbox) = self.camera_outbox else {
             return Ok(0);
         };
+        let Some(enrollment) = self.active_camera_enrollment() else {
+            return Ok(0);
+        };
+        let (Some(hotel_id), Some(token)) = (enrollment.hotel_id, enrollment.token) else {
+            return Ok(0);
+        };
         let current = now.unwrap_or_else(Utc::now);
         let pending = outbox
-            .due(current, batch_size)
+            .due_for_hotel(&hotel_id, current, batch_size)
             .map_err(ApiError::value)?;
         if pending.is_empty() {
             return Ok(0);
         }
+
+        // Sync precedes newly queued camera events where practical without blocking via failure loops
+        let inst_now = Instant::now();
+        if let Some(ref tracker) = self.inventory_tracker {
+            if !tracker.has_synced_successfully() || tracker.should_sync(inst_now) {
+                let _ = self.sync_camera_inventory(inst_now);
+            }
+        }
+
         let payloads: Vec<Value> = pending
             .iter()
             .map(|p| serde_json::to_value(p.event.to_payload()).unwrap_or(Value::Null))
             .collect();
-        match self.upload_camera_events(&payloads, 10.0) {
+        if !self.is_current_camera_token(&token) {
+            return Ok(0);
+        }
+        match self.upload_camera_events(&token, &payloads, 10.0) {
             Ok(_) => {
                 let ack_at = now.unwrap_or_else(Utc::now);
                 for item in &pending {
@@ -810,6 +992,9 @@ impl WorkstationAgent {
                 Ok(pending.len())
             }
             Err(err) => {
+                if !self.is_current_camera_token(&token) {
+                    return Ok(0);
+                }
                 let retry_at = now.unwrap_or_else(Utc::now);
                 for item in &pending {
                     let _ = outbox.retry(&item.event.event_id, retry_at);
@@ -829,6 +1014,10 @@ impl WorkstationAgent {
 
             if let Some(token) = self.credential_store.load() {
                 if !self.credential_store.is_disabled() {
+                    if self.camera_enabled.load(Ordering::Relaxed) {
+                        let now_inst = Instant::now();
+                        self.handle_camera_result(self.sync_camera_inventory(now_inst));
+                    }
                     match self.poll_command(&token) {
                         Ok(_) => self.set_status("online", None),
                         Err(err) => {
@@ -847,11 +1036,19 @@ impl WorkstationAgent {
                     }
                     self.handle_drain_result(self.drain_events());
                     if self.camera_enabled.load(Ordering::Relaxed) {
-                        self.handle_drain_result(self.drain_camera_events(None, 50));
+                        self.handle_camera_result(self.drain_camera_events(None, 50));
                     }
                 }
+            } else if let Some(ref tracker) = self.inventory_tracker {
+                tracker.reset();
             }
             self.sleep_interruptible(self.interval);
+        }
+    }
+
+    fn handle_camera_result<T>(&self, result: Result<T, ApiError>) {
+        if let Err(err) = result && err.status == Some(401) {
+            self.handle_drain_result::<()>(Err(err));
         }
     }
 
@@ -893,5 +1090,23 @@ impl ScanSubmitter for WorkstationAgent {
 
     fn identity_ptr(&self) -> usize {
         self as *const WorkstationAgent as usize
+    }
+}
+
+impl LiveAnswerSubmitter for WorkstationAgent {
+    fn submit_live_answer(
+        &self,
+        session_id: &str,
+        token: &str,
+        answer_sdp: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Result<Value, String> {
+        self.submit_live_answer(session_id, token, answer_sdp, error_code)
+            .map_err(|e| e.to_string())
+    }
+
+    fn is_token_valid(&self, token: &str) -> bool {
+        !self.credential_store.is_disabled()
+            && self.credential_store.load().as_deref() == Some(token)
     }
 }

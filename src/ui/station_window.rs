@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -86,7 +87,8 @@ struct TrayHandles {
 
 pub struct StationApp {
     scanner: Arc<ScannerRuntime>,
-    camera_panel: CameraPanel,
+    camera_panel: Arc<Mutex<CameraPanel>>,
+    camera_stop: Arc<AtomicBool>,
     brand_logo: Option<TextureHandle>,
     bg_texture: Option<TextureHandle>,
     active_tab: StationTab,
@@ -159,10 +161,42 @@ impl StationApp {
         let brand_logo = load_brand_logo_texture(&cc.egui_ctx);
         let bg_texture = Some(create_botanical_bg_texture(&cc.egui_ctx));
         let (action_tx, action_rx) = mpsc::channel();
-        let camera_panel = CameraPanel::new(
-            camera_settings_path,
-            Some(Arc::clone(&scanner.camera_outbox)),
-        );
+        let camera_panel = Arc::new(Mutex::new(
+            CameraPanel::new(
+                camera_settings_path,
+                Some(Arc::clone(&scanner.camera_outbox)),
+                Some(Arc::clone(&scanner.camera_inventory)),
+            )
+            .with_photo_support(
+                Some(Arc::clone(&scanner.photo_context_store)),
+                scanner.photo_writer.clone(),
+            ),
+        ));
+        let camera_stop = Arc::new(AtomicBool::new(false));
+        let panel_bg = Arc::clone(&camera_panel);
+        let stop_bg = Arc::clone(&camera_stop);
+        let scanner_bg = Arc::clone(&scanner);
+        thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let (enabled, hotel_id, workstation_id) =
+                    scanner_bg.camera_monitor_context_full();
+                let active = {
+                    let mut panel = panel_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    panel.background_tick_full(
+                        enabled,
+                        hotel_id.as_deref(),
+                        workstation_id.as_deref(),
+                    );
+                    panel.has_active_streams()
+                };
+                thread::sleep(Duration::from_millis(if active { 33 } else { 120 }));
+            }
+        });
         let local_dev = is_local_dev_mode();
         let hide_startup_toggle =
             local_dev || env::var("VIETSAGE_SCANNER_LOCAL_TEST").as_deref() == Ok("1");
@@ -181,6 +215,7 @@ impl StationApp {
         let mut app = Self {
             scanner,
             camera_panel,
+            camera_stop,
             brand_logo,
             bg_texture,
             active_tab: StationTab::Scanner,
@@ -250,6 +285,12 @@ impl StationApp {
         }
         app.refresh_scanner_status();
         app
+    }
+
+    fn camera_panel(&self) -> std::sync::MutexGuard<'_, CameraPanel> {
+        self.camera_panel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn refresh_scanner_status(&mut self) {
@@ -410,13 +451,11 @@ impl StationApp {
             self.confirm_logout = false;
         }
 
-        if !signed_in || !self.can_use_camera {
-            if self.camera_panel.has_active_streams() {
-                self.camera_panel.shutdown();
-            }
-            if self.active_tab == StationTab::Camera && self.can_use_scanner {
-                self.active_tab = StationTab::Scanner;
-            }
+        if (!signed_in || !self.can_use_camera)
+            && self.active_tab == StationTab::Camera
+            && self.can_use_scanner
+        {
+            self.active_tab = StationTab::Scanner;
         }
         if signed_in {
             if !self.can_use_scanner && self.can_use_camera {
@@ -762,7 +801,8 @@ impl StationApp {
 
     fn shutdown_and_exit(&mut self, ctx: &egui::Context) {
         self.exiting = true;
-        self.camera_panel.shutdown();
+        self.camera_stop.store(true, Ordering::Release);
+        self.camera_panel().shutdown();
         self.scanner.stop();
         self.tray = None;
         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -911,10 +951,10 @@ impl StationApp {
     }
 
     fn show_header(&mut self, ctx: &egui::Context) {
-        let live_cams = self.camera_panel.live_camera_count();
+        let live_cams = self.camera_panel().live_camera_count();
 
         let header_resp = egui::TopBottomPanel::top("station_header")
-            .exact_height(64.0)
+            .exact_height(68.0)
             .frame(
                 egui::Frame::none()
                     .fill(Color32::from_rgba_unmultiplied(0xFF, 0xFD, 0xF7, 234))
@@ -927,8 +967,8 @@ impl StationApp {
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(rt_bold("VietSage", 17.0, GREEN_INK));
-                        ui.label(rt_regular(format!("Trạm lễ tân · v{APP_VERSION}"), 12.0, MUTED));
+                        ui.label(rt_bold("VietSage", 19.5, GREEN_INK));
+                        ui.label(rt_regular(format!("Trạm lễ tân · v{APP_VERSION}"), 13.5, MUTED));
                     });
                     if self.local_dev {
                         ui.add_space(10.0);
@@ -936,12 +976,12 @@ impl StationApp {
                     }
 
                     if self.account_logged_in && self.can_use_scanner && self.can_use_camera {
-                        ui.add_space(18.0);
+                        ui.add_space(14.0);
 
                         egui::Frame::none()
                             .fill(SURFACE_SUBTLE)
                             .stroke(Stroke::new(1.0_f32, BORDER))
-                            .rounding(Rounding::same(19.0))
+                            .rounding(Rounding::same(20.0))
                             .inner_margin(Margin::same(3.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -951,8 +991,8 @@ impl StationApp {
                                         "Máy quét CCCD",
                                         self.active_tab == StationTab::Scanner,
                                         true,
-                                        132.0,
-                                        30.0,
+                                        136.0,
+                                        32.0,
                                         None,
                                     )
                                     .clicked()
@@ -972,8 +1012,8 @@ impl StationApp {
                                         &cam_label,
                                         self.active_tab == StationTab::Camera,
                                         true,
-                                        112.0,
-                                        30.0,
+                                        116.0,
+                                        32.0,
                                         cam_indicator,
                                     )
                                     .clicked()
@@ -996,7 +1036,7 @@ impl StationApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if self.account_logged_in {
                             let logout_busy = self.busy.contains("account_logout");
                             if action_button_with_icon(
@@ -1004,7 +1044,7 @@ impl StationApp {
                                 "Đăng xuất",
                                 ButtonVariant::GoldSoft,
                                 !logout_busy,
-                                Some(106.0),
+                                Some(110.0),
                                 32.0,
                                 Some(ButtonIcon::Logout),
                             )
@@ -1036,7 +1076,7 @@ impl StationApp {
                                         &label,
                                         ButtonVariant::Gold,
                                         !self.busy.contains("apply_update"),
-                                        Some(140.0),
+                                        Some(150.0),
                                         32.0,
                                     )
                                     .clicked()
@@ -1076,18 +1116,25 @@ impl StationApp {
                             }
 
                             if let Some(ref email) = self.account_email {
-                                let identity = match self.account_role_name.as_deref() {
+                                let full_identity = match self.account_role_name.as_deref() {
                                     Some(role) => format!("{email} | {role}"),
+                                    None => email.clone(),
+                                };
+                                let display_text = match self.account_role_name.as_deref() {
+                                    Some(role) => {
+                                        let name = email.split('@').next().unwrap_or(email);
+                                        format!("{name} · {role}")
+                                    }
                                     None => email.clone(),
                                 };
                                 egui::Frame::none()
                                     .fill(SURFACE)
                                     .stroke(Stroke::new(1.0_f32, BORDER))
                                     .rounding(Rounding::same(16.0))
-                                    .inner_margin(Margin::symmetric(12.0, 6.0))
+                                    .inner_margin(Margin::symmetric(10.0, 5.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 7.0;
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             let (dot_rect, _) = ui.allocate_exact_size(
                                                 Vec2::splat(8.0),
                                                 egui::Sense::hover(),
@@ -1097,9 +1144,14 @@ impl StationApp {
                                                 3.5,
                                                 LIVE_DOT,
                                             );
-                                            ui.label(rt_regular(identity, 12.0, INK));
+                                            ui.add(
+                                                egui::Label::new(rt_regular(&display_text, 13.5, INK))
+                                                    .truncate(),
+                                            );
                                         });
-                                    });
+                                    })
+                                    .response
+                                    .on_hover_text(full_identity);
                             }
                         }
                     });
@@ -1148,8 +1200,8 @@ impl StationApp {
     fn show_login_gate(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
-        let card_w = avail_w.clamp(320.0, 430.0);
-        let top_pad = ((avail_h - 360.0) * 0.42).max(20.0);
+        let card_w = avail_w.clamp(340.0, 450.0);
+        let top_pad = ((avail_h - 380.0) * 0.42).max(20.0);
         let side_pad = ((avail_w - card_w) * 0.5).max(0.0);
 
         egui::ScrollArea::vertical()
@@ -1168,10 +1220,10 @@ impl StationApp {
                             ui.horizontal(|ui| {
                                 section_accent_bar(ui);
                                 ui.add_space(6.0);
-                                ui.label(rt_bold("Đăng nhập VietSage", 18.0, INK));
+                                ui.label(rt_bold("Đăng nhập VietSage", 20.5, INK));
                                 if let Some(ref host) = self.station_host {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(rt_regular(host, 12.0, SUBTLE));
+                                        ui.label(rt_regular(host, 13.5, SUBTLE));
                                     });
                                 }
                             });
@@ -1181,7 +1233,7 @@ impl StationApp {
                             let busy_login = self.busy.contains("account_login");
                             let busy_browser = self.busy.contains("account_connect");
 
-                            ui.label(rt_semibold("Email", 13.0, INK));
+                            ui.label(rt_semibold("Email", 15.0, INK));
                             let email_resp = ui.add_enabled(
                                 !busy_login,
                                 egui::TextEdit::singleline(&mut self.login_email)
@@ -1193,11 +1245,11 @@ impl StationApp {
                                     ),
                             );
 
-                            ui.label(rt_semibold("Mật khẩu", 13.0, INK));
+                            ui.label(rt_semibold("Mật khẩu", 15.0, INK));
                             let mut submitted_via_enter = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let toggle_w = 56.0;
+                                let toggle_w = 64.0;
                                 let pass_w = (inner_w - toggle_w - 6.0).max(160.0);
                                 let pass_resp = ui.add_enabled(
                                     !busy_login,
@@ -1222,7 +1274,7 @@ impl StationApp {
                                     ButtonVariant::Secondary,
                                     !busy_login,
                                     Some(toggle_w),
-                                    34.0,
+                                    36.0,
                                 )
                                 .clicked()
                                 {
@@ -1257,7 +1309,7 @@ impl StationApp {
                                 ButtonVariant::Primary,
                                 can_submit,
                                 Some(inner_w),
-                                38.0,
+                                40.0,
                             )
                             .clicked()
                                 || (submitted_via_enter && can_submit)
@@ -1278,7 +1330,7 @@ impl StationApp {
                                 ButtonVariant::Secondary,
                                 !busy_login && !busy_browser,
                                 Some(inner_w),
-                                34.0,
+                                38.0,
                             )
                             .clicked()
                             {
@@ -1293,9 +1345,9 @@ impl StationApp {
     fn show_no_features_panel(&mut self, ui: &mut egui::Ui) {
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
-        let card_w = avail_w.clamp(340.0, 480.0);
+        let card_w = avail_w.clamp(360.0, 500.0);
         let side_pad = ((avail_w - card_w) * 0.5).max(0.0);
-        let top_pad = ((avail_h - 240.0) * 0.42).max(24.0);
+        let top_pad = ((avail_h - 260.0) * 0.42).max(24.0);
 
         ui.add_space(top_pad);
         ui.horizontal(|ui| {
@@ -1310,16 +1362,16 @@ impl StationApp {
                     ui.horizontal(|ui| {
                         section_accent_bar(ui);
                         ui.add_space(6.0);
-                        ui.label(rt_semibold("Chưa kích hoạt tính năng trạm", 16.5, INK));
+                        ui.label(rt_semibold("Chưa kích hoạt tính năng trạm", 19.0, INK));
                     });
                     if let Some(ref hotel_name) = self.hotel_name {
-                        ui.label(rt_regular(hotel_name, 13.0, MUTED));
+                        ui.label(rt_regular(hotel_name, 15.0, MUTED));
                     }
                     self.show_hotel_selector(ui, "locked_hotel_combo", inner_w);
                     ui.add(
                         egui::Label::new(rt_regular(
                             "Khách sạn hiện tại chưa được bật Máy quét CCCD hoặc Camera trên VietSage.",
-                            13.0,
+                            15.0,
                             MUTED,
                         ))
                         .wrap(),
@@ -1337,8 +1389,8 @@ impl StationApp {
                             "Làm mới quyền",
                             ButtonVariant::Secondary,
                             !self.busy.contains("refresh_context"),
-                            Some(140.0),
-                            36.0,
+                            Some(156.0),
+                            38.0,
                         )
                         .clicked()
                         {
@@ -1349,8 +1401,8 @@ impl StationApp {
                             "Đăng xuất",
                             ButtonVariant::DangerSoft,
                             !self.busy.contains("account_logout"),
-                            Some(110.0),
-                            36.0,
+                            Some(124.0),
+                            38.0,
                         )
                         .clicked()
                         {
@@ -1376,12 +1428,12 @@ impl StationApp {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(rt_semibold("Trạm VietSage", 14.0, INK));
+                    ui.label(rt_semibold("Trạm VietSage", 16.0, INK));
                     if let Some(ref hname) = self.hotel_name {
-                        ui.label(rt_regular(format!("· {hname}"), 13.0, MUTED));
+                        ui.label(rt_regular(format!("· {hname}"), 15.0, MUTED));
                     }
                     status_pill(ui, self.station_tone, &self.station_status_label);
-                    self.show_hotel_selector(ui, "camera_hotel_combo", 200.0);
+                    self.show_hotel_selector(ui, "camera_hotel_combo", 210.0);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.paired {
@@ -1390,8 +1442,8 @@ impl StationApp {
                                 "Ngắt kết nối",
                                 ButtonVariant::DangerSoft,
                                 can_disconnect,
-                                Some(120.0),
-                                32.0,
+                                Some(138.0),
+                                34.0,
                             )
                             .clicked()
                             {
@@ -1402,8 +1454,8 @@ impl StationApp {
                             "Kết nối trạm",
                             ButtonVariant::Gold,
                             can_connect,
-                            Some(138.0),
-                            32.0,
+                            Some(154.0),
+                            34.0,
                             Some(ButtonIcon::ChevronRight),
                         )
                         .clicked()
@@ -1420,15 +1472,15 @@ impl StationApp {
                             Some(d) => format!("{msg} ({d})"),
                             None => msg.clone(),
                         };
-                        ui.label(rt_regular(text, 12.5, MUTED));
+                        ui.label(rt_regular(text, 14.5, MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if action_button(
                                 ui,
                                 "Thay thế trạm cũ",
                                 ButtonVariant::Danger,
                                 !self.busy.contains("bind_replace"),
-                                Some(144.0),
-                                30.0,
+                                Some(168.0),
+                                34.0,
                             )
                             .clicked()
                             {
@@ -1456,7 +1508,7 @@ impl StationApp {
                 let side_pad = ((avail_w - content_w) * 0.5).max(0.0);
                 let col_w = ((content_w - gap) * 0.5).floor().max(360.0);
                 let right_w = (content_w - gap - col_w).max(360.0);
-                let col_h = (avail_h - 32.0).clamp(410.0, 480.0);
+                let col_h = (avail_h - 32.0).clamp(430.0, 500.0);
                 let top_pad = ((avail_h - col_h) * 0.5).max(8.0);
 
                 ui.add_space(top_pad);
@@ -1508,7 +1560,7 @@ impl StationApp {
 
         let inner_w = (card_w - 44.0).max(260.0);
         let inner_h = (card_h - 44.0).max(320.0);
-        let btn_w = 152.0;
+        let btn_w = 172.0;
         let info_w = (inner_w - btn_w - 16.0).max(160.0);
 
         let resp = card_frame(22.0).show(ui, |ui| {
@@ -1522,10 +1574,10 @@ impl StationApp {
                 ui.horizontal(|ui| {
                     section_accent_bar(ui);
                     ui.add_space(6.0);
-                    ui.label(rt_semibold("Trạng thái kết nối", 16.0, INK));
+                    ui.label(rt_semibold("Trạng thái kết nối", 18.5, INK));
                     if let Some(ref host) = self.station_host {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(rt_regular(host, 12.5, SUBTLE));
+                            ui.label(rt_regular(host, 14.0, SUBTLE));
                         });
                     }
                 });
@@ -1533,15 +1585,15 @@ impl StationApp {
                 ui.add_space(12.0);
                 hairline_divider(ui);
 
-                let header_used = (ui.cursor().top() - card_top).max(34.0);
+                let header_used = (ui.cursor().top() - card_top).max(36.0);
                 let conflict_reserve = if self.workstation_conflict.is_some() {
-                    88.0
+                    94.0
                 } else {
                     0.0
                 };
-                let rows_total_h = (inner_h - header_used - conflict_reserve).max(196.0);
-                let row_h = ((rows_total_h - 1.0) / 2.0).floor().clamp(96.0, 148.0);
-                let row_info_top_pad = ((row_h - 56.0) * 0.5).max(10.0);
+                let rows_total_h = (inner_h - header_used - conflict_reserve).max(204.0);
+                let row_h = ((rows_total_h - 1.0) / 2.0).floor().clamp(104.0, 154.0);
+                let row_info_top_pad = ((row_h - 64.0) * 0.5).max(10.0);
 
                 // Row 1: Trạm VietSage (account-bound directly via desktop token)
                 ui.allocate_ui_with_layout(
@@ -1558,9 +1610,9 @@ impl StationApp {
                                 ui.spacing_mut().item_spacing.y = 6.0;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(rt_semibold("Trạm VietSage", 14.5, INK));
+                                    ui.label(rt_semibold("Trạm VietSage", 16.5, INK));
                                     if let Some(ref hname) = self.hotel_name {
-                                        ui.label(rt_regular(format!("· {hname}"), 12.5, MUTED));
+                                        ui.label(rt_regular(format!("· {hname}"), 14.5, MUTED));
                                     }
                                 });
                                 status_pill(ui, self.station_tone, &self.station_status_label);
@@ -1575,7 +1627,7 @@ impl StationApp {
                                     ButtonVariant::DangerSoft,
                                     can_disconnect,
                                     Some(btn_w),
-                                    38.0,
+                                    40.0,
                                 )
                                 .clicked()
                                 {
@@ -1585,9 +1637,9 @@ impl StationApp {
                                 ui,
                                 "Kết nối trạm",
                                 ButtonVariant::Gold,
-                                can_connect,
+                               can_connect,
                                 Some(btn_w),
-                                38.0,
+                                40.0,
                                 Some(ButtonIcon::ChevronRight),
                             )
                             .clicked()
@@ -1614,15 +1666,15 @@ impl StationApp {
                                     None => msg.clone(),
                                 };
                                 ui.add(
-                                    egui::Label::new(rt_regular(summary, 12.5, INK)).wrap(),
+                                    egui::Label::new(rt_regular(summary, 14.5, INK)).wrap(),
                                 );
                                 if action_button(
                                     ui,
                                     "Thay thế trạm cũ & kết nối máy này",
                                     ButtonVariant::Danger,
                                     !self.busy.contains("bind_replace"),
-                                    Some(240.0),
-                                    32.0,
+                                    Some(292.0),
+                                    36.0,
                                 )
                                 .clicked()
                                 {
@@ -1648,7 +1700,7 @@ impl StationApp {
                                 ui.set_min_size(Vec2::new(info_w, row_h));
                                 ui.add_space(row_info_top_pad);
                                 ui.spacing_mut().item_spacing.y = 6.0;
-                                ui.label(rt_semibold("Đầu đọc CCCD HN-212", 14.5, INK));
+                                ui.label(rt_semibold("Đầu đọc CCCD HN-212", 16.5, INK));
                                 status_pill(ui, self.reader_tone, &self.reader_status_label);
                             },
                         );
@@ -1659,7 +1711,7 @@ impl StationApp {
                                 ButtonVariant::Secondary,
                                 !self.busy.contains("reader"),
                                 Some(btn_w),
-                                38.0,
+                                40.0,
                                 Some(ButtonIcon::Refresh),
                             )
                             .clicked()
@@ -1682,7 +1734,7 @@ impl StationApp {
             ui.vertical(|ui| {
                 // Header + primary quick-open action button
                 ui.horizontal(|ui| {
-                    ui.label(rt_semibold("Truy cập VietSage", 16.0, INK));
+                    ui.label(rt_semibold("Truy cập VietSage", 18.5, INK));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let open_variant = if self.paired {
                             ButtonVariant::Primary
@@ -1694,8 +1746,8 @@ impl StationApp {
                             "Mở VietSage",
                             open_variant,
                             !self.busy.contains("web"),
-                            Some(132.0),
-                            36.0,
+                            Some(148.0),
+                            38.0,
                         )
                         .clicked()
                         {
@@ -1710,7 +1762,7 @@ impl StationApp {
 
                 // Toggle rows
                 ui.horizontal(|ui| {
-                    ui.label(rt_regular("Tự mở VietSage khi vào ca", 13.5, MUTED));
+                    ui.label(rt_regular("Tự mở VietSage khi vào ca", 15.5, MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if toggle_switch(ui, self.auto_open_enabled, true).clicked() {
                             self.toggle_auto_open();
@@ -1721,7 +1773,7 @@ impl StationApp {
                 if !self.hide_startup_toggle {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(rt_regular("Khởi động cùng Windows", 13.5, MUTED));
+                        ui.label(rt_regular("Khởi động cùng Windows", 15.5, MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if toggle_switch(ui, self.startup_enabled, true).clicked() {
                                 self.toggle_startup();
@@ -1733,7 +1785,7 @@ impl StationApp {
                 if self.update_snapshot.enabled {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(rt_regular(format!("Phiên bản v{APP_VERSION}"), 13.5, MUTED));
+                        ui.label(rt_regular(format!("Phiên bản v{APP_VERSION}"), 15.5, MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if self.update_snapshot.phase == UpdatePhase::ReadyToInstall {
                                 let ver = self
@@ -1746,8 +1798,8 @@ impl StationApp {
                                     &format!("Cập nhật v{ver}"),
                                     ButtonVariant::Gold,
                                     !self.busy.contains("apply_update"),
-                                    Some(132.0),
-                                    28.0,
+                                    Some(156.0),
+                                    32.0,
                                 )
                                 .clicked()
                                 {
@@ -1769,8 +1821,8 @@ impl StationApp {
                                     btn_label,
                                     ButtonVariant::Secondary,
                                     !checking,
-                                    Some(132.0),
-                                    28.0,
+                                    Some(156.0),
+                                    32.0,
                                 )
                                 .clicked()
                                 {
@@ -1799,7 +1851,7 @@ impl StationApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 // Header: Title + status pill + Clear button
                 ui.horizontal(|ui| {
-                    ui.label(rt_semibold("Thông tin quét CCCD", 16.0, INK));
+                    ui.label(rt_semibold("Thông tin quét CCCD", 18.5, INK));
                     ui.add_space(8.0);
                     if let Some(ref c) = card {
                         let pill_text = if c.scanned_at_label.is_empty() {
@@ -1824,8 +1876,8 @@ impl StationApp {
                                 "Xóa",
                                 ButtonVariant::Secondary,
                                 true,
-                                Some(62.0),
-                                28.0,
+                                Some(70.0),
+                                30.0,
                             )
                             .clicked()
                             {
@@ -1861,10 +1913,10 @@ impl StationApp {
                                 ui.spacing_mut().item_spacing.y = 6.0;
                                 paint_cccd_empty_illustration(ui);
                                 ui.add_space(4.0);
-                                ui.label(rt_semibold("Chưa có dữ liệu quét", 15.0, INK));
+                                ui.label(rt_semibold("Chưa có dữ liệu quét", 17.5, INK));
                                 ui.label(rt_regular(
                                     "Đặt thẻ CCCD lên đầu đọc HN-212 để tự điền thông tin.",
-                                    12.5,
+                                    14.5,
                                     MUTED,
                                 ));
                             });
@@ -1948,7 +2000,7 @@ impl StationApp {
                                     name_w,
                                     "Họ và tên",
                                     &c.person_name,
-                                    15.5,
+                                    18.0,
                                     INK,
                                     true,
                                 );
@@ -1958,7 +2010,7 @@ impl StationApp {
                                     id_w,
                                     "Số CCCD",
                                     &c.id_code,
-                                    15.0,
+                                    17.5,
                                     GREEN_INK,
                                     false,
                                 );
@@ -2014,7 +2066,7 @@ impl StationApp {
                                         ui.add_space(cell_gap);
                                     }
                                     let col = if *val == "—" { SUBTLE } else { INK };
-                                    paint_card_field_sized(ui, cell_w, lbl, val, 13.0, col, false);
+                                    paint_card_field_sized(ui, cell_w, lbl, val, 15.0, col, false);
                                 }
                             });
 
@@ -2026,7 +2078,7 @@ impl StationApp {
                                     info_w,
                                     "Nơi thường trú",
                                     &c.residence_place,
-                                    13.0,
+                                    15.0,
                                     INK,
                                     false,
                                 );
@@ -2062,7 +2114,7 @@ impl StationApp {
             "Trạm này sẽ dừng nhận lệnh quét từ VietSage.",
             "Ngắt kết nối",
             ButtonVariant::Danger,
-            118.0,
+            136.0,
         ) {
             Some(true) => {
                 self.confirm_disconnect = false;
@@ -2086,7 +2138,7 @@ impl StationApp {
             "Đăng xuất sẽ ngắt kết nối trạm này và dừng nhận lệnh từ VietSage.",
             "Đăng xuất",
             ButtonVariant::Danger,
-            110.0,
+            124.0,
         ) {
             Some(true) => {
                 self.confirm_logout = false;
@@ -2126,7 +2178,7 @@ impl StationApp {
             &body,
             "Cập nhật ngay",
             ButtonVariant::Primary,
-            132.0,
+            148.0,
         ) {
             Some(true) => {
                 self.apply_staged_update(ctx);
@@ -2198,7 +2250,7 @@ impl eframe::App for StationApp {
                     self.show_no_features_panel(ui);
                 } else if !self.can_use_scanner && self.can_use_camera {
                     self.show_camera_connection_bar(ui);
-                    self.camera_panel.show(ctx, ui);
+                    self.camera_panel().show(ctx, ui);
                 } else {
                     match self.active_tab {
                         StationTab::Scanner => self.show_scanner_tab(ui),
@@ -2206,7 +2258,7 @@ impl eframe::App for StationApp {
                             if !self.paired {
                                 self.show_camera_connection_bar(ui);
                             }
-                            self.camera_panel.show(ctx, ui);
+                            self.camera_panel().show(ctx, ui);
                         }
                     }
                 }
@@ -2218,7 +2270,7 @@ impl eframe::App for StationApp {
         self.show_update_modal(ctx);
 
         // Repaint cadence: ~30 FPS while camera streaming, ~8 FPS otherwise for snappy tray events
-        if self.camera_panel.has_active_streams() {
+        if self.camera_panel().has_active_streams() {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -2226,7 +2278,8 @@ impl eframe::App for StationApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.camera_panel.shutdown();
+        self.camera_stop.store(true, Ordering::Release);
+        self.camera_panel().shutdown();
         self.scanner.stop();
     }
 }
@@ -2247,7 +2300,7 @@ fn paint_card_field_sized(
             ui.set_min_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.y = 3.0;
-            ui.label(rt_regular(label, 12.0, SUBTLE));
+            ui.label(rt_regular(label, 14.0, SUBTLE));
             let text = if bold {
                 rt_bold(value, value_size, value_color)
             } else {

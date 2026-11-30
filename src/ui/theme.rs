@@ -7,7 +7,7 @@ use std::sync::Arc;
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CursorIcon, FontData, FontDefinitions, FontFamily,
     FontId, IconData, Layout, Margin, Pos2, Rect, Response, RichText, Rounding, Sense, Stroke,
-    TextureHandle, TextureOptions, Vec2, Visuals,
+    TextStyle, TextureHandle, TextureOptions, Vec2, Visuals,
 };
 use image::imageops::FilterType;
 
@@ -286,9 +286,21 @@ pub fn configure_fonts_and_style(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     ctx.style_mut(|style| {
+        style.text_styles.insert(TextStyle::Small, font_regular(13.0));
+        style.text_styles.insert(TextStyle::Body, font_regular(15.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, font_semibold(15.0));
+        style
+            .text_styles
+            .insert(TextStyle::Heading, font_semibold(19.0));
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(14.5, FontFamily::Monospace),
+        );
         style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         style.spacing.button_padding = Vec2::new(12.0, 6.0);
-        style.spacing.interact_size = Vec2::new(36.0, 32.0);
+        style.spacing.interact_size = Vec2::new(36.0, 34.0);
         style.spacing.scroll.bar_width = 7.0;
         style.spacing.scroll.handle_min_length = 28.0;
         style.interaction.tooltip_delay = 0.35;
@@ -366,17 +378,17 @@ pub fn confirm_modal(
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            let content_w = 340.0;
+            let content_w = 368.0;
             ui.set_width(content_w);
             ui.set_max_width(content_w);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(rt_semibold(title, 16.0, INK));
+                ui.label(rt_semibold(title, 18.5, INK));
                 ui.add_space(8.0);
-                ui.add(egui::Label::new(rt_regular(body, 13.5, MUTED)).wrap());
+                ui.add(egui::Label::new(rt_regular(body, 15.5, MUTED)).wrap());
                 ui.add_space(18.0);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(content_w, 34.0),
+                    Vec2::new(content_w, 36.0),
                     Layout::right_to_left(Align::Center),
                     |ui| {
                         if action_button(
@@ -385,14 +397,14 @@ pub fn confirm_modal(
                             confirm_variant,
                             true,
                             Some(confirm_width),
-                            34.0,
+                            36.0,
                         )
                         .clicked()
                         {
                             confirmed = true;
                         }
                         ui.add_space(6.0);
-                        if action_button(ui, "Hủy", ButtonVariant::Secondary, true, Some(80.0), 34.0)
+                        if action_button(ui, "Hủy", ButtonVariant::Secondary, true, Some(86.0), 36.0)
                             .clicked()
                         {
                             cancelled = true;
@@ -439,15 +451,15 @@ pub fn status_pill_with_icon(
     icon: Option<ButtonIcon>,
 ) {
     let (dot, bg, border, text_color) = tone.colors();
-    let font = font_semibold(12.0);
+    let font = font_semibold(14.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, text_color);
-    let pad_x = 11.0;
+    let pad_x = 12.0;
     let lead_w = if icon.is_some() { 13.0 } else { 7.0 };
     let gap = 6.5;
     let total_w = pad_x * 2.0 + lead_w + gap + galley.size().x;
-    let total_h = (galley.size().y + 9.0).max(26.0);
+    let total_h = (galley.size().y + 10.0).max(28.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
 
     let painter = ui.painter();
@@ -474,13 +486,13 @@ pub fn status_pill_with_icon(
 }
 
 pub fn header_mode_pill(ui: &mut egui::Ui, icon: ButtonIcon, label: &str) {
-    let font = font_semibold(12.5);
+    let font = font_semibold(14.5);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, INK);
-    let pad_x = 12.0;
+    let pad_x = 13.0;
     let icon_w = 14.0;
     let gap = 7.0;
     let total_w = pad_x * 2.0 + icon_w + gap + galley.size().x;
-    let total_h = 32.0;
+    let total_h = (galley.size().y + 12.0).max(34.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
 
     let painter = ui.painter();
@@ -519,7 +531,7 @@ pub fn count_badge(ui: &mut egui::Ui, count: usize) {
         .rounding(Rounding::same(99.0))
         .inner_margin(Margin::symmetric(7.0, 2.0))
         .show(ui, |ui| {
-            ui.label(rt_semibold(count.to_string(), 12.0, MUTED));
+            ui.label(rt_semibold(count.to_string(), 13.5, MUTED));
         });
 }
 
@@ -555,12 +567,13 @@ pub fn action_button_with_icon(
     height: f32,
     icon: Option<ButtonIcon>,
 ) -> Response {
-    let font = font_semibold(13.0);
+    let font = font_semibold(15.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
     let icon_space = if icon.is_some() { 18.0 } else { 0.0 };
-    let desired_w = width.unwrap_or_else(|| (galley.size().x + 30.0 + icon_space).max(80.0));
+    let min_w = galley.size().x + 28.0 + icon_space;
+    let desired_w = width.map_or_else(|| min_w.max(84.0), |w| w.max(min_w));
     let sense = if enabled {
         Sense::click()
     } else {
@@ -768,9 +781,9 @@ pub fn segmented_item(
     }
 
     let font = if selected {
-        font_semibold(13.0)
+        font_semibold(15.0)
     } else {
-        font_regular(13.0)
+        font_regular(15.0)
     };
     let galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
 
@@ -872,7 +885,7 @@ pub fn notice_banner(ui: &mut egui::Ui, tone: StatusTone, text: &str, dismissibl
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(text_w);
-                        ui.add(egui::Label::new(rt_regular(text, 12.5, text_color)).wrap());
+                        ui.add(egui::Label::new(rt_regular(text, 14.5, text_color)).wrap());
                     },
                 );
 
@@ -880,7 +893,7 @@ pub fn notice_banner(ui: &mut egui::Ui, tone: StatusTone, text: &str, dismissibl
                     let resp = ui
                         .add_sized(
                             [close_w, 20.0],
-                            egui::Button::new(rt_semibold("×", 15.0, text_color)).frame(false),
+                            egui::Button::new(rt_semibold("×", 17.0, text_color)).frame(false),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand);
                     if resp.clicked() {

@@ -218,6 +218,7 @@ pub struct AccountClient {
     pub base_url: String,
     pub credential_store: Arc<AccountCredentialStore>,
     pub settings_store: Option<Arc<AccountSettingsStore>>,
+    local_dev_override: Option<bool>,
     session_lock: Mutex<()>,
 }
 
@@ -231,6 +232,22 @@ impl AccountClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             credential_store,
             settings_store,
+            local_dev_override: None,
+            session_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn new_with_local_dev(
+        base_url: &str,
+        credential_store: Arc<AccountCredentialStore>,
+        settings_store: Option<Arc<AccountSettingsStore>>,
+        local_dev: bool,
+    ) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            credential_store,
+            settings_store,
+            local_dev_override: Some(local_dev),
             session_lock: Mutex::new(()),
         }
     }
@@ -358,6 +375,15 @@ impl AccountClient {
     }
 
     pub fn login_with_password(&self, email: &str, password: &str) -> Result<AccountInfo, ApiError> {
+        self.login_with_password_with_consent(email, password, true)
+    }
+
+    pub fn login_with_password_with_consent(
+        &self,
+        email: &str,
+        password: &str,
+        trusted_consent: bool,
+    ) -> Result<AccountInfo, ApiError> {
         let trimmed_email = email.trim();
         if trimmed_email.is_empty() {
             return Err(ApiError::value("Vui lòng nhập email VietSage."));
@@ -374,7 +400,11 @@ impl AccountClient {
             &format!("{}/api/auth/scanner/account/login", self.base_url),
             "POST",
             None,
-            Some(&json!({ "email": trimmed_email, "password": password })),
+            Some(&json!({
+                "email": trimmed_email,
+                "password": password,
+                "trustedConsent": trusted_consent,
+            })),
             10.0,
         )?;
         let mut creds = AccountCredentials {
@@ -787,7 +817,8 @@ impl AccountClient {
     }
 
     pub fn validate_web_ticket_url(&self, raw_url: &str) -> Result<(), ApiError> {
-        self.validate_web_ticket_url_with_dev(raw_url, is_local_dev_mode())
+        let local_dev = self.local_dev_override.unwrap_or_else(is_local_dev_mode);
+        self.validate_web_ticket_url_with_dev(raw_url, local_dev)
     }
 
     pub fn validate_web_ticket_url_with_dev(

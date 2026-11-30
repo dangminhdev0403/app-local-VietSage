@@ -16,11 +16,12 @@ use reqwest::blocking::Client;
 use serde_json::Value;
 
 use vietsage_station::camera::geometry::app_root_dir;
+use vietsage_station::camera::photo_vault::{run_photo_vault_service_cli, run_vault_admin_cli};
 use vietsage_station::camera::worker::run_worker_cli;
 use vietsage_station::scanner::local_storage::get_appdata_dir;
 use vietsage_station::scanner::receiver_server::{is_port_in_use, ScannerRuntime, LISTEN_PORT};
 use vietsage_station::scanner::workstation_client::is_local_dev_mode;
-use vietsage_station::ui::station_window::{StationApp, UiCommand};
+use vietsage_station::ui::station_window::{StationApp, UiCommand, WindowWakeHandle};
 use vietsage_station::updater::{
     run_apply_update_cli, spawn_updater_helper, PendingUpdateLaunch,
 };
@@ -69,11 +70,57 @@ fn notify_foreground_instance(port: u16) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
+#[cfg(windows)]
+fn show_already_running_notice(port: u16) {
+    use std::ptr;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+
+    let title: Vec<u16> = "VietSage · Trạm lễ tân"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let msg: Vec<u16> = format!(
+        "Ứng dụng đang chạy nền trên cổng {port}.\nHãy chọn Thoát từ khay hệ thống (hoặc kết thúc tiến trình cũ trong Task Manager) rồi mở lại."
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+    // SAFETY: `msg` and `title` are valid null-terminated UTF-16 slices alive across the call.
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            msg.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_already_running_notice(port: u16) {
+    eprintln!(
+        "Ứng dụng đang chạy trên cổng {port}. Chọn Thoát từ khay hệ thống rồi mở lại."
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
     if args.iter().any(|a| a == "--apply-update") {
         let code = run_apply_update_cli(&args);
+        std::process::exit(code);
+    }
+
+    if args.iter().any(|a| a == "--photo-vault-service") {
+        let code = run_photo_vault_service_cli();
+        std::process::exit(code);
+    }
+
+    if args
+        .iter()
+        .any(|a| a == "--vault-admin-lock" || a == "--vault-admin-unlock")
+    {
+        let code = run_vault_admin_cli(&args);
         std::process::exit(code);
     }
 
@@ -111,10 +158,8 @@ fn main() {
         return;
     }
     if is_port_in_use(listen_port) {
-        if !is_silent {
-            eprintln!(
-                "Ứng dụng đang chạy trên cổng {listen_port}. Chọn Thoát từ khay hệ thống rồi mở lại."
-            );
+        if !is_silent && !notify_foreground_instance(listen_port) {
+            show_already_running_notice(listen_port);
         }
         return;
     }
@@ -126,12 +171,15 @@ fn main() {
     }
 
     let (ui_cmd_tx, ui_cmd_rx) = mpsc::channel::<UiCommand>();
+    let wake_handle = Arc::new(WindowWakeHandle::default());
+    let wake_fg = Arc::clone(&wake_handle);
     let scanner = match ScannerRuntime::new(
         runtime_dir,
         listen_port,
         None,
         Some(Arc::new(move || {
             let _ = ui_cmd_tx.send(UiCommand::Show(None));
+            wake_fg.wake();
         })),
     ) {
         Ok(rt) => rt,
@@ -185,6 +233,7 @@ fn main() {
     let scanner_ui = Arc::clone(&scanner);
     let pending_update: Arc<Mutex<Option<PendingUpdateLaunch>>> = Arc::new(Mutex::new(None));
     let pending_update_ui = Arc::clone(&pending_update);
+    let wake_ui = Arc::clone(&wake_handle);
     let _ = eframe::run_native(
         window_title,
         native_options,
@@ -196,6 +245,7 @@ fn main() {
                 is_silent,
                 ui_cmd_rx,
                 pending_update_ui,
+                wake_ui,
             )))
         }),
     );

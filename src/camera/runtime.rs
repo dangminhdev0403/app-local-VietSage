@@ -13,6 +13,7 @@ use crate::camera::geometry::{foot, CountingLine, Zone, HEIGHT, WIDTH};
 use crate::camera::outbox::CameraOutbox;
 use crate::camera::photos::{
     daily_scope_key, hotel_local_date, PhotoContextStore, PhotoWriter, SavePhotoJob,
+    TelegramPhotoJob,
 };
 use crate::camera::profiles::CountingMode;
 
@@ -492,6 +493,7 @@ impl CounterMode {
 
 const CAMERA_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const CAMERA_LIVE_FRAME_TIMEOUT: Duration = Duration::from_secs(12);
+const CAMERA_STOP_FORCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct CameraRuntime {
     pub camera_id: String,
@@ -515,6 +517,7 @@ pub struct CameraRuntime {
     pub phone_mode: bool,
     counting_state: Option<(Option<Zone>, bool)>,
     frame_deadline: Option<Instant>,
+    stopping_since: Option<Instant>,
     daily_active_date: Option<String>,
     daily_captured_scopes: HashMap<String, String>,
 }
@@ -544,6 +547,7 @@ impl CameraRuntime {
             phone_mode: false,
             counting_state: None,
             frame_deadline: None,
+            stopping_since: None,
             daily_active_date: None,
             daily_captured_scopes: HashMap::new(),
         }
@@ -652,6 +656,7 @@ impl CameraRuntime {
         }
         self.session = Some(session);
         self.frame_deadline = Some(Instant::now() + CAMERA_FIRST_FRAME_TIMEOUT);
+        self.stopping_since = None;
         self.state = CameraState::Connecting;
         self.message = "Đang khởi động tiến trình nhận diện ONNX…".to_string();
     }
@@ -665,8 +670,20 @@ impl CameraRuntime {
         }
         self.clear_preview();
         self.frame_deadline = None;
+        self.stopping_since = Some(Instant::now());
         self.state = CameraState::Stopping;
         self.message = "Đang dừng camera…".to_string();
+    }
+
+    pub fn force_stop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.force_kill();
+        }
+        self.clear_preview();
+        self.frame_deadline = None;
+        self.stopping_since = None;
+        self.state = CameraState::Idle;
+        self.message.clear();
     }
 
     pub fn reset(&mut self) {
@@ -676,7 +693,22 @@ impl CameraRuntime {
 
     pub fn poll(&mut self, region: Option<Zone>, paused: bool) -> bool {
         if self.session.is_none() {
+            if self.state == CameraState::Stopping {
+                self.stopping_since = None;
+                self.state = CameraState::Idle;
+                self.message = "Đã dừng.".to_string();
+                return true;
+            }
             return false;
+        }
+        if self.state == CameraState::Stopping
+            && self
+                .stopping_since
+                .is_some_and(|started| started.elapsed() >= CAMERA_STOP_FORCE_TIMEOUT)
+        {
+            self.force_stop();
+            self.message = "Đã dừng.".to_string();
+            return true;
         }
         let finished = self.session.as_ref().is_none_or(CaptureSession::is_finished);
         let state_before = self.state;
@@ -693,6 +725,7 @@ impl CameraRuntime {
         if finished {
             self.session = None;
             self.frame_deadline = None;
+            self.stopping_since = None;
             if self.state == CameraState::Stopping {
                 self.state = CameraState::Idle;
                 self.message = "Đã dừng.".to_string();
@@ -920,24 +953,47 @@ impl CameraRuntime {
             self.counter.set_total(1);
             recorded += 1;
 
+            let telegram_enabled = self
+                .photo_context_store
+                .as_ref()
+                .zip(self.hotel_id.as_deref())
+                .zip(self.workstation_id.as_deref())
+                .is_some_and(|((pc_store, hid), wid)| {
+                    pc_store.is_telegram_photo_enabled(hid, wid)
+                });
+
             if self.mode != "demo"
-                && self.photo_capture_enabled
                 && ev.frame_number == frame_number
                 && let Some(ref writer) = self.photo_writer
                 && let Some(hid) = self.hotel_id.as_deref()
-                && let Some(confirmed_ctx) = confirmed_ctx
             {
-                writer.submit(SavePhotoJob {
-                    event_id: ev.event_id,
-                    hotel_id: hid.to_string(),
-                    camera_id: self.camera_id.clone(),
-                    room: confirmed_ctx.room,
-                    camera_name: confirmed_ctx.camera_name,
-                    captured_at: ev.occurred_at,
-                    rgb_bytes: Arc::clone(rgb_bytes),
-                    width: WIDTH as u32,
-                    height: HEIGHT as u32,
-                });
+                if telegram_enabled && !self.camera_id.is_empty() {
+                    writer.submit_telegram(TelegramPhotoJob {
+                        event_id: ev.event_id.clone(),
+                        hotel_id: hid.to_string(),
+                        camera_id: self.camera_id.clone(),
+                        captured_at: ev.occurred_at,
+                        direction: ev.direction.clone(),
+                        rgb_bytes: Arc::clone(rgb_bytes),
+                        width: WIDTH as u32,
+                        height: HEIGHT as u32,
+                    });
+                }
+                if self.photo_capture_enabled
+                    && let Some(confirmed_ctx) = confirmed_ctx
+                {
+                    writer.submit(SavePhotoJob {
+                        event_id: ev.event_id,
+                        hotel_id: hid.to_string(),
+                        camera_id: self.camera_id.clone(),
+                        room: confirmed_ctx.room,
+                        camera_name: confirmed_ctx.camera_name,
+                        captured_at: ev.occurred_at,
+                        rgb_bytes: Arc::clone(rgb_bytes),
+                        width: WIDTH as u32,
+                        height: HEIGHT as u32,
+                    });
+                }
             }
         }
         recorded
@@ -963,5 +1019,31 @@ mod tests {
 
         assert!(camera.poll(None, false));
         assert_eq!(camera.state, CameraState::Error);
+    }
+
+    #[test]
+    fn force_stop_detaches_session_and_resets_stopping_state() {
+        let mut camera = CameraRuntime::new("test".to_string(), None);
+        camera.session = Some(CaptureSession::new("phone".to_string(), String::new(), None));
+        camera.stop();
+        assert_eq!(camera.state, CameraState::Stopping);
+        assert!(camera.session.is_some());
+
+        camera.force_stop();
+        assert_eq!(camera.state, CameraState::Idle);
+        assert!(camera.session.is_none());
+        assert!(camera.message.is_empty());
+    }
+
+    #[test]
+    fn stopping_timeout_recovers_to_idle_automatically() {
+        let mut camera = CameraRuntime::new("test".to_string(), None);
+        camera.session = Some(CaptureSession::new("phone".to_string(), String::new(), None));
+        camera.state = CameraState::Stopping;
+        camera.stopping_since = Some(Instant::now() - CAMERA_STOP_FORCE_TIMEOUT);
+
+        assert!(camera.poll(None, false));
+        assert_eq!(camera.state, CameraState::Idle);
+        assert!(camera.session.is_none());
     }
 }

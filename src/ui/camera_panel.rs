@@ -21,7 +21,10 @@ use crate::camera::inventory::{
     CameraInventoryItem, CameraInventorySnapshot, CameraInventoryStatus, CameraInventoryTracker,
 };
 use crate::camera::outbox::CameraOutbox;
-use crate::camera::photos::{PhotoContextStore, PhotoWriter};
+use crate::camera::photo_vault::{
+    launch_uac_vault_action, pick_local_folder_dialog, PhotoVaultManager,
+};
+use crate::camera::photos::{PhotoContextStore, PhotoStore, PhotoWriter};
 use crate::camera::profiles::{
     load_profiles, save_profiles, validate_rtsp_url, CameraProfile, CountingMode,
 };
@@ -31,14 +34,14 @@ use crate::camera::relay::{
 use crate::camera::runtime::{CameraRuntime, CameraState};
 use chrono::Utc;
 use crate::ui::theme::{
-    action_button, card_frame, confirm_modal, count_badge, font_regular, font_semibold,
-    hairline_divider, modal_frame, notice_banner, paint_modal_backdrop, paint_status_dot,
-    paint_vertical_gradient_pill, paint_viewfinder_corners, rt_bold, rt_regular, rt_semibold,
-    section_accent_bar, segmented_item, status_pill, toggle_switch, ButtonVariant, StatusTone,
-    AMBER_INK, AMBER_SOFT, BORDER, BOX_OUTSIDE, CHAMPAGNE_GOLD, DANGER, DANGER_BORDER, DANGER_DOT,
-    DANGER_INK, DANGER_SOFT, DEEP_FOREST, GREEN_BORDER, GREEN_INK, GREEN_SOFT, INK, MUTED, STAGE,
-    STAGE_BORDER, STAGE_IDLE_BOTTOM, STAGE_IDLE_TOP, SUBTLE, SURFACE, SURFACE_HOVER,
-    SURFACE_SUBTLE, ZONE_COLOR,
+    action_button, action_button_with_icon, card_frame, confirm_modal, count_badge, font_regular,
+    font_semibold, hairline_divider, modal_frame, notice_banner, paint_modal_backdrop,
+    paint_status_dot, paint_vertical_gradient_pill, paint_viewfinder_corners, rt_bold, rt_regular,
+    rt_semibold, section_accent_bar, segmented_item, status_pill, toggle_switch, ButtonIcon,
+    ButtonVariant, StatusTone, AMBER_INK, AMBER_SOFT, BORDER, BOX_OUTSIDE, CHAMPAGNE_GOLD, DANGER,
+    DANGER_BORDER, DANGER_DOT, DANGER_INK, DANGER_SOFT, DEEP_FOREST, GREEN_BORDER, GREEN_INK,
+    GREEN_SOFT, INK, MUTED, STAGE, STAGE_BORDER, STAGE_IDLE_BOTTOM, STAGE_IDLE_TOP, SUBTLE,
+    SURFACE, SURFACE_HOVER, SURFACE_SUBTLE, ZONE_COLOR,
 };
 
 const RELAY_URL: &str = "rtsp://127.0.0.1:8554/";
@@ -90,6 +93,26 @@ enum BgMessage {
         camera_id: String,
         error: Option<String>,
     },
+    FolderPicked {
+        path: Option<PathBuf>,
+        error: Option<String>,
+        for_export: bool,
+    },
+    VaultActionDone {
+        tone: StatusTone,
+        message: String,
+    },
+}
+
+struct VaultDialogState {
+    root_input: String,
+    password_input: String,
+    new_password_input: String,
+    reveal_password: bool,
+    busy: bool,
+    pending_uac_lock: Option<bool>,
+    notice: String,
+    notice_tone: StatusTone,
 }
 
 struct ProfileDialogState {
@@ -141,6 +164,8 @@ pub struct CameraPanel {
     workstation_id: Option<String>,
     photo_context_store: Option<Arc<PhotoContextStore>>,
     photo_writer: Option<Arc<PhotoWriter>>,
+    photo_vault: Option<Arc<PhotoVaultManager>>,
+    photo_store: Option<Arc<PhotoStore>>,
     selected_id: Option<String>,
     pending_rtsp: HashMap<String, bool>,
     relay_proc: Option<Child>,
@@ -159,6 +184,7 @@ pub struct CameraPanel {
     last_rendered_frame: u64,
 
     dialog: Option<ProfileDialogState>,
+    vault_dialog: Option<VaultDialogState>,
     confirm_action: Option<ConfirmAction>,
 
     bg_tx: mpsc::Sender<BgMessage>,
@@ -213,6 +239,8 @@ impl CameraPanel {
             workstation_id: None,
             photo_context_store: None,
             photo_writer: None,
+            photo_vault: None,
+            photo_store: None,
             selected_id: first,
             pending_rtsp: HashMap::new(),
             relay_proc: None,
@@ -227,6 +255,7 @@ impl CameraPanel {
             last_rendered_camera: None,
             last_rendered_frame: 0,
             dialog: None,
+            vault_dialog: None,
             confirm_action: None,
             bg_tx,
             bg_rx,
@@ -399,6 +428,17 @@ impl CameraPanel {
         }
         self.photo_context_store = store;
         self.photo_writer = writer;
+        self
+    }
+
+    #[must_use]
+    pub fn with_photo_vault(
+        mut self,
+        vault: Option<Arc<PhotoVaultManager>>,
+        photo_store: Option<Arc<PhotoStore>>,
+    ) -> Self {
+        self.photo_vault = vault;
+        self.photo_store = photo_store;
         self
     }
 
@@ -636,6 +676,29 @@ impl CameraPanel {
         }
     }
 
+    fn reconnect_camera(&mut self, key: &str) {
+        if let Some(cancelled) = self.pending_rtsp.get_mut(key) {
+            *cancelled = true;
+        }
+        self.pending_rtsp.remove(key);
+        self.retries.remove(key);
+        if let Some(cam) = self.cameras.get_mut(key) {
+            cam.force_stop();
+        }
+        if let Some(p) = self.profiles.get_mut(key) {
+            if p.needs_rtsp_url() {
+                self.update_inventory_snapshot();
+                self.refresh_status_text();
+                return;
+            }
+            p.enabled = true;
+        }
+        let _ = self.persist_profiles();
+        self.start_camera_by_id(key);
+        self.update_inventory_snapshot();
+        self.refresh_status_text();
+    }
+
     fn poll_background(&mut self) {
         loop {
             match self.bg_rx.try_recv() {
@@ -707,6 +770,69 @@ impl CameraPanel {
                         self.status_text = "Đã lưu và đăng ký luồng với go2rtc.".to_string();
                     }
                     self.update_inventory_snapshot();
+                }
+                Ok(BgMessage::FolderPicked {
+                    path,
+                    error,
+                    for_export,
+                }) => {
+                    let export_pw = self.vault_dialog.as_ref().map(|v| v.password_input.clone());
+                    if let Some(ref mut vd) = self.vault_dialog {
+                        vd.busy = false;
+                        if let Some(err) = error {
+                            vd.notice_tone = StatusTone::Danger;
+                            vd.notice = err;
+                        } else if let Some(chosen) = path {
+                            if !for_export {
+                                vd.root_input = chosen.to_string_lossy().to_string();
+                                vd.notice.clear();
+                            } else if let (Some(store), Some(hid)) =
+                                (self.photo_store.as_ref(), self.hotel_id.as_deref())
+                            {
+                                let store_clone = Arc::clone(store);
+                                let hotel = hid.to_string();
+                                let pw = export_pw.unwrap_or_default();
+                                let tx = self.bg_tx.clone();
+                                vd.busy = true;
+                                thread::spawn(move || {
+                                    let pw_opt = (!pw.trim().is_empty()).then_some(pw.as_str());
+                                    let msg = match store_clone.export_photos_to_dir(
+                                        &hotel,
+                                        pw_opt,
+                                        &chosen,
+                                    ) {
+                                        Ok(count) => BgMessage::VaultActionDone {
+                                            tone: StatusTone::Success,
+                                            message: format!(
+                                                "Đã giải mã và xuất {count} ảnh (.jpg) ra {}",
+                                                chosen.display()
+                                            ),
+                                        },
+                                        Err(e) => BgMessage::VaultActionDone {
+                                            tone: StatusTone::Danger,
+                                            message: e,
+                                        },
+                                    };
+                                    let _ = tx.send(msg);
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(BgMessage::VaultActionDone { tone, message }) => {
+                    if let Some(ref mut vd) = self.vault_dialog {
+                        vd.busy = false;
+                        vd.pending_uac_lock = None;
+                        vd.notice_tone = tone;
+                        vd.notice = message;
+                        if tone == StatusTone::Success {
+                            vd.password_input.clear();
+                            vd.new_password_input.clear();
+                            if let Some(ref vault) = self.photo_vault {
+                                vd.root_input = vault.active_root().to_string_lossy().to_string();
+                            }
+                        }
+                    }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
@@ -882,6 +1008,7 @@ impl CameraPanel {
             });
 
         self.show_profile_dialog(ctx);
+        self.show_vault_dialog(ctx);
         self.show_confirm_dialog(ctx);
     }
 
@@ -1069,14 +1196,38 @@ impl CameraPanel {
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_toggle = profile.as_ref().is_some_and(|p| !p.needs_rtsp_url())
-                        && st != Some(CameraState::Stopping)
-                        && !self.editing_region;
+                    let is_stopping = st == Some(CameraState::Stopping);
+                    let can_start_profile = profile.as_ref().is_some_and(|p| !p.needs_rtsp_url());
+                    let can_toggle = can_start_profile && !is_stopping && !self.editing_region;
                     let (toggle_label, toggle_variant) = if busy {
                         ("Dừng", ButtonVariant::Danger)
                     } else {
                         ("Bắt đầu", ButtonVariant::Primary)
                     };
+
+                    let show_toolbar_reconnect = !self.editing_region
+                        && can_start_profile
+                        && (is_stopping || (st == Some(CameraState::Error) && busy));
+                    if show_toolbar_reconnect
+                        && let Some(ref id) = selected
+                    {
+                        let reconnect_id = id.clone();
+                        if action_button_with_icon(
+                            ui,
+                            "Kết nối lại",
+                            ButtonVariant::Primary,
+                            true,
+                            Some(126.0),
+                            34.0,
+                            Some(ButtonIcon::Refresh),
+                        )
+                        .clicked()
+                        {
+                            self.reconnect_camera(&reconnect_id);
+                        }
+                        ui.add_space(4.0);
+                    }
+
                     if action_button(
                         ui,
                         toggle_label,
@@ -1103,6 +1254,22 @@ impl CameraPanel {
                     if cfg_resp.clicked() {
                         self.open_profile_dialog(profile.as_ref());
                     }
+
+                    if self.photo_vault.is_some() {
+                        ui.add_space(4.0);
+                        if action_button(
+                            ui,
+                            "Kho ảnh",
+                            ButtonVariant::Secondary,
+                            !self.editing_region,
+                            Some(86.0),
+                            34.0,
+                        )
+                        .clicked()
+                        {
+                            self.open_vault_dialog();
+                        }
+                    }
                 });
             });
         });
@@ -1110,9 +1277,13 @@ impl CameraPanel {
 
     fn show_status_footer(&self, ui: &mut egui::Ui) {
         let selected_state = self.selected_id.as_deref().map(|id| self.camera_state(id));
+        let is_stopping = selected_state == Some(CameraState::Stopping);
         let tone = if self.config_error || selected_state == Some(CameraState::Error) {
             StatusTone::Danger
-        } else if self.editing_region || selected_state == Some(CameraState::Connecting) {
+        } else if self.editing_region
+            || selected_state == Some(CameraState::Connecting)
+            || is_stopping
+        {
             StatusTone::Warning
         } else if selected_state == Some(CameraState::Live) {
             StatusTone::Success
@@ -1372,13 +1543,26 @@ impl CameraPanel {
 
         if !frame_ready {
             let st = self.camera_state(&selected_id);
+            let can_reconnect = self
+                .profiles
+                .get(&selected_id)
+                .is_some_and(|p| !p.needs_rtsp_url());
+            let show_reconnect = can_reconnect
+                && matches!(st, CameraState::Stopping | CameraState::Error)
+                && !self.editing_region
+                && self.dialog.is_none()
+                && self.confirm_action.is_none();
             let (tone, title, hint) = match st {
                 CameraState::Connecting => (StatusTone::Warning, "Đang kết nối camera…", None),
-                CameraState::Stopping => (StatusTone::Warning, "Đang dừng luồng…", None),
+                CameraState::Stopping => (
+                    StatusTone::Warning,
+                    "Đang dừng luồng…",
+                    Some("Bấm Kết nối lại nếu camera chưa dừng hẳn"),
+                ),
                 CameraState::Error => (
                     StatusTone::Danger,
                     "Không nhận được tín hiệu",
-                    Some("Kiểm tra kết nối camera"),
+                    Some("Bấm Kết nối lại để thử lại"),
                 ),
                 _ => (
                     StatusTone::Neutral,
@@ -1387,6 +1571,34 @@ impl CameraPanel {
                 ),
             };
             paint_canvas_placeholder(&painter, rect, tone, title, hint);
+
+            if show_reconnect {
+                let btn_w = 136.0_f32;
+                let btn_h = 34.0_f32;
+                let btn_top_left = Pos2::new(
+                    rect.center().x - btn_w * 0.5,
+                    rect.center().y + 76.0 - btn_h * 0.5,
+                );
+                let reconnect_clicked = egui::Area::new(egui::Id::new("canvas_reconnect_btn"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(btn_top_left)
+                    .show(ctx, |ui| {
+                        action_button_with_icon(
+                            ui,
+                            "Kết nối lại",
+                            ButtonVariant::Primary,
+                            true,
+                            Some(btn_w),
+                            btn_h,
+                            Some(ButtonIcon::Refresh),
+                        )
+                        .clicked()
+                    })
+                    .inner;
+                if reconnect_clicked {
+                    self.reconnect_camera(&selected_id);
+                }
+            }
             return;
         }
 
@@ -1626,6 +1838,7 @@ impl CameraPanel {
         let mut trigger_probe: Option<(String, String)> = None;
         let mut trigger_save = false;
         let mut trigger_delete: Option<(String, Option<String>)> = None;
+        let mut trigger_open_vault = false;
 
         let title = if is_edit {
             "Cấu hình camera"
@@ -1815,7 +2028,20 @@ impl CameraPanel {
                             }
                         });
 
-                        ui.label(rt_semibold("Chụp ảnh lượt đếm", 15.0, INK));
+                        let telegram_enabled = self.photo_context_store.as_ref().is_some_and(|store| {
+                            if let (Some(h_id), Some(w_id)) = (&self.hotel_id, &self.workstation_id) {
+                                store.is_telegram_photo_enabled(h_id, w_id)
+                            } else {
+                                false
+                            }
+                        });
+
+                        let photo_label = if telegram_enabled {
+                            "Lưu bản sao trên máy"
+                        } else {
+                            "Chụp ảnh lượt đếm"
+                        };
+                        ui.label(rt_semibold(photo_label, 15.0, INK));
                         ui.horizontal(|ui| {
                             let can_toggle = is_confirmed && dlg.mode_choice != "demo" && !dlg.saving;
                             if toggle_switch(ui, dlg.photo_capture_enabled, can_toggle).clicked() && can_toggle {
@@ -1824,6 +2050,12 @@ impl CameraPanel {
                             ui.add_space(8.0);
                             let hint_text = if dlg.mode_choice == "demo" {
                                 "Video mẫu không hỗ trợ chụp ảnh"
+                            } else if telegram_enabled {
+                                if dlg.photo_capture_enabled {
+                                    "Telegram: Tự gửi ảnh · Đang lưu thêm trên máy"
+                                } else {
+                                    "Telegram: Tự gửi ảnh (không lưu trên máy)"
+                                }
                             } else if !is_confirmed {
                                 "Cần liên kết trạm và camera trên hệ thống quản lý để bật lưu ảnh"
                             } else if dlg.photo_capture_enabled {
@@ -1834,6 +2066,47 @@ impl CameraPanel {
                             ui.label(rt_regular(hint_text, 14.0, MUTED));
                         });
                         ui.end_row();
+
+                        if dlg.photo_capture_enabled
+                            && let Some(ref vault) = self.photo_vault
+                        {
+                            let snap = vault.snapshot();
+                            let lock_tag = if snap.ntfs_locked && snap.encryption_enabled {
+                                "Đã mã hóa + Khóa Admin"
+                            } else if snap.encryption_enabled {
+                                "Đã mã hóa (.vsimg)"
+                            } else if snap.ntfs_locked {
+                                "Đã khóa quyền Admin"
+                            } else {
+                                "Chưa đặt mật khẩu bảo vệ"
+                            };
+                            ui.label(rt_semibold("Kho lưu ảnh", 15.0, INK));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.label(rt_regular(
+                                    snap.active_root.to_string_lossy().as_ref(),
+                                    13.0,
+                                    MUTED,
+                                ));
+                                ui.horizontal(|ui| {
+                                    ui.label(rt_regular(lock_tag, 12.5, SUBTLE));
+                                    ui.add_space(8.0);
+                                    if action_button(
+                                        ui,
+                                        "Cấu hình đường dẫn & Khóa…",
+                                        ButtonVariant::Secondary,
+                                        !dlg.saving,
+                                        Some(204.0),
+                                        30.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        trigger_open_vault = true;
+                                    }
+                                });
+                            });
+                            ui.end_row();
+                        }
                     });
 
                 if !dlg.notice.is_empty() {
@@ -1926,6 +2199,10 @@ impl CameraPanel {
                     });
                 }
             });
+
+        if trigger_open_vault {
+            self.open_vault_dialog();
+        }
 
         if let Some((kind, value)) = trigger_probe {
             match self.ensure_relay() {
@@ -2167,6 +2444,484 @@ impl CameraPanel {
             self.dialog = None;
             self.selected_id = Some(key);
             self.refresh_status_text();
+        }
+    }
+
+    fn open_vault_dialog(&mut self) {
+        let Some(ref vault) = self.photo_vault else {
+            return;
+        };
+        let snap = vault.snapshot();
+        self.vault_dialog = Some(VaultDialogState {
+            root_input: snap.active_root.to_string_lossy().to_string(),
+            password_input: String::new(),
+            new_password_input: String::new(),
+            reveal_password: false,
+            busy: false,
+            pending_uac_lock: None,
+            notice: String::new(),
+            notice_tone: StatusTone::Neutral,
+        });
+    }
+
+    fn show_vault_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ref vault_arc) = self.photo_vault else {
+            return;
+        };
+        if self.vault_dialog.is_none() {
+            return;
+        }
+        let vault = Arc::clone(vault_arc);
+        let snap = vault.snapshot();
+        paint_modal_backdrop(ctx, "camera_vault_backdrop");
+
+        let mut close_dialog = false;
+        let mut pick_folder_for: Option<bool> = None; // false = root, true = export
+        let mut save_root_opt: Option<Option<PathBuf>> = None;
+        let mut trigger_set_pw = false;
+        let mut trigger_disable_enc = false;
+        let mut trigger_uac: Option<bool> = None;
+
+        egui::Window::new("camera_vault_modal")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .frame(modal_frame())
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                let Some(ref mut vd) = self.vault_dialog else {
+                    return;
+                };
+                ui.set_width(520.0);
+                ui.horizontal(|ui| {
+                    section_accent_bar(ui);
+                    ui.add_space(6.0);
+                    ui.label(rt_bold("Kho ảnh & Bảo mật thư mục", 18.0, INK));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(ui, "×", ButtonVariant::Secondary, !vd.busy, Some(30.0), 30.0)
+                            .clicked()
+                        {
+                            close_dialog = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                hairline_divider(ui);
+                ui.add_space(10.0);
+
+                // UAC elevation consent prompt inside app before triggering Windows UAC
+                if let Some(lock_mode) = vd.pending_uac_lock {
+                    let title_uac = if lock_mode {
+                        "Yêu cầu quyền Quản trị viên để khóa thư mục"
+                    } else {
+                        "Yêu cầu quyền Quản trị viên để mở khóa thư mục"
+                    };
+                    let detail_uac = if lock_mode {
+                        "Ứng dụng cần bạn chấp nhận hộp thoại UAC (Run as Administrator) để:\n• Cài đặt dịch vụ nền VietSagePhotoVault (chạy quyền SYSTEM) phục vụ ghi/đọc ảnh cho Web.\n• Khóa quyền NTFS trên thư mục lưu ảnh: chặn người dùng thường xem, xóa, đổi tên hoặc di chuyển.\n\nNhấn 'Cấp quyền (UAC)' rồi chọn Yes (hoặc nhập mật khẩu Admin) trên cửa sổ Windows."
+                    } else {
+                        "Ứng dụng cần bạn chấp nhận hộp thoại UAC (Run as Administrator) để khôi phục quyền truy cập NTFS cho thư mục ảnh.\n\nNhấn 'Cấp quyền (UAC)' rồi chọn Yes trên cửa sổ Windows."
+                    };
+                    ui.label(rt_semibold(title_uac, 15.5, INK));
+                    ui.add_space(6.0);
+                    ui.label(rt_regular(detail_uac, 13.5, MUTED));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if action_button(
+                            ui,
+                            "Quay lại",
+                            ButtonVariant::Secondary,
+                            !vd.busy,
+                            Some(96.0),
+                            34.0,
+                        )
+                        .clicked()
+                        {
+                            vd.pending_uac_lock = None;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(
+                                ui,
+                                if vd.busy {
+                                    "Đang xử lý UAC…"
+                                } else {
+                                    "Cấp quyền (UAC)"
+                                },
+                                ButtonVariant::Primary,
+                                !vd.busy,
+                                Some(156.0),
+                                34.0,
+                            )
+                            .clicked()
+                            {
+                                trigger_uac = Some(lock_mode);
+                            }
+                        });
+                    });
+                    return;
+                }
+
+                // 1. Storage path
+                ui.label(rt_semibold("Thư mục lưu ảnh", 14.5, INK));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        !vd.busy && !snap.ntfs_locked,
+                        egui::TextEdit::singleline(&mut vd.root_input)
+                            .desired_width(305.0)
+                            .margin(Margin::symmetric(8.0, 6.0)),
+                    );
+                    if action_button(
+                        ui,
+                        "Chọn…",
+                        ButtonVariant::Secondary,
+                        !vd.busy && !snap.ntfs_locked,
+                        Some(76.0),
+                        32.0,
+                    )
+                    .clicked()
+                    {
+                        pick_folder_for = Some(false);
+                    }
+                    if action_button(
+                        ui,
+                        "Áp dụng",
+                        ButtonVariant::Primary,
+                        !vd.busy && !snap.ntfs_locked && !vd.root_input.trim().is_empty(),
+                        Some(82.0),
+                        32.0,
+                    )
+                    .clicked()
+                    {
+                        save_root_opt = Some(Some(PathBuf::from(vd.root_input.trim())));
+                    }
+                    if action_button(
+                        ui,
+                        "Mặc định",
+                        ButtonVariant::Secondary,
+                        !vd.busy && !snap.ntfs_locked && snap.is_custom_root,
+                        Some(74.0),
+                        32.0,
+                    )
+                    .clicked()
+                    {
+                        save_root_opt = Some(None);
+                    }
+                });
+                if snap.ntfs_locked {
+                    ui.label(rt_regular(
+                        "Đang khóa quyền Windows. Mở khóa (Admin) nếu cần đổi đường dẫn.",
+                        12.5,
+                        AMBER_INK,
+                    ));
+                }
+
+                ui.add_space(10.0);
+                hairline_divider(ui);
+                ui.add_space(10.0);
+
+                // 2. Password & AES-256-GCM encryption
+                let enc_status = if snap.encryption_enabled {
+                    "Đang bật mã hóa AES-256-GCM (.vsimg) — không thể mở ảnh trực tiếp từ Explorer"
+                } else {
+                    "Chưa bật mã hóa tệp ảnh"
+                };
+                ui.label(rt_semibold("Mật khẩu kho ảnh & Mã hóa tệp", 14.5, INK));
+                ui.label(rt_regular(enc_status, 12.5, if snap.encryption_enabled { GREEN_INK } else { MUTED }));
+                ui.add_space(6.0);
+
+                if snap.has_password {
+                    ui.horizontal(|ui| {
+                        ui.label(rt_regular("Mật khẩu hiện tại:", 13.5, MUTED));
+                        ui.add_enabled(
+                            !vd.busy,
+                            egui::TextEdit::singleline(&mut vd.password_input)
+                                .password(!vd.reveal_password)
+                                .desired_width(250.0)
+                                .margin(Margin::symmetric(8.0, 5.0))
+                                .hint_text("Nhập mật khẩu hiện tại để xác thực"),
+                        );
+                        if action_button(
+                            ui,
+                            if vd.reveal_password { "Ẩn" } else { "Hiện" },
+                            ButtonVariant::Secondary,
+                            !vd.busy,
+                            Some(56.0),
+                            28.0,
+                        )
+                        .clicked()
+                        {
+                            vd.reveal_password = !vd.reveal_password;
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
+                ui.horizontal(|ui| {
+                    let pw_label = if snap.has_password {
+                        "Mật khẩu mới:"
+                    } else {
+                        "Đặt mật khẩu (>=6):"
+                    };
+                    ui.label(rt_regular(pw_label, 13.5, MUTED));
+                    ui.add_enabled(
+                        !vd.busy,
+                        egui::TextEdit::singleline(&mut vd.new_password_input)
+                            .password(!vd.reveal_password)
+                            .desired_width(205.0)
+                            .margin(Margin::symmetric(8.0, 5.0))
+                            .hint_text("Tối thiểu 6 ký tự"),
+                    );
+                    if action_button(
+                        ui,
+                        if snap.has_password { "Đổi & Bật" } else { "Đặt & Bật mã hóa" },
+                        ButtonVariant::Primary,
+                        !vd.busy && !vd.new_password_input.trim().is_empty(),
+                        Some(134.0),
+                        30.0,
+                    )
+                    .clicked()
+                    {
+                        trigger_set_pw = true;
+                    }
+                    if snap.encryption_enabled
+                        && action_button(
+                            ui,
+                            "Tắt",
+                            ButtonVariant::Secondary,
+                            !vd.busy,
+                            Some(52.0),
+                            30.0,
+                        )
+                        .clicked()
+                    {
+                        trigger_disable_enc = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                hairline_divider(ui);
+                ui.add_space(10.0);
+
+                // 3. Windows NTFS Lock (Service + UAC Run as Admin) & Decrypted Export
+                let ntfs_status = if snap.ntfs_locked {
+                    if snap.service_running {
+                        "Đã khóa NTFS (chỉ SYSTEM) · Dịch vụ VietSagePhotoVault đang chạy"
+                    } else {
+                        "Đã khóa NTFS · Dịch vụ nền chưa phản hồi (cần cấp lại UAC hoặc khởi động dịch vụ)"
+                    }
+                } else {
+                    "Chưa khóa quyền NTFS ở mức Windows"
+                };
+                ui.label(rt_semibold("Khóa thư mục Windows (Run as Admin) & Xuất ảnh", 14.5, INK));
+                ui.label(rt_regular(
+                    ntfs_status,
+                    12.5,
+                    if snap.ntfs_locked && snap.service_running {
+                        GREEN_INK
+                    } else if snap.ntfs_locked {
+                        AMBER_INK
+                    } else {
+                        MUTED
+                    },
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if snap.ntfs_locked {
+                        if action_button(
+                            ui,
+                            "Mở khóa thư mục (Admin)",
+                            ButtonVariant::DangerSoft,
+                            !vd.busy,
+                            Some(195.0),
+                            32.0,
+                        )
+                        .clicked()
+                        {
+                            if snap.has_password && vd.password_input.trim().is_empty() {
+                                vd.notice_tone = StatusTone::Warning;
+                                vd.notice = "Nhập mật khẩu kho ảnh hiện tại trước khi mở khóa.".to_string();
+                            } else if snap.has_password
+                                && let Err(e) = vault.verify_password(vd.password_input.trim())
+                            {
+                                vd.notice_tone = StatusTone::Danger;
+                                vd.notice = e;
+                            } else {
+                                vd.pending_uac_lock = Some(false);
+                                vd.notice.clear();
+                            }
+                        }
+                    } else if action_button(
+                        ui,
+                        "Khóa thư mục (Admin)",
+                        ButtonVariant::Secondary,
+                        !vd.busy,
+                        Some(175.0),
+                        32.0,
+                    )
+                    .clicked()
+                    {
+                        vd.pending_uac_lock = Some(true);
+                        vd.notice.clear();
+                    }
+
+                    ui.add_space(8.0);
+                    if self.photo_store.is_some()
+                        && action_button(
+                            ui,
+                            "Xuất ảnh (.jpg)…",
+                            ButtonVariant::Secondary,
+                            !vd.busy,
+                            Some(138.0),
+                            32.0,
+                        )
+                        .clicked()
+                    {
+                        if snap.has_password && vd.password_input.trim().is_empty() {
+                            vd.notice_tone = StatusTone::Warning;
+                            vd.notice = "Nhập mật khẩu kho ảnh hiện tại trước khi xuất ảnh.".to_string();
+                        } else {
+                            pick_folder_for = Some(true);
+                        }
+                    }
+                });
+
+                if !vd.notice.is_empty() {
+                    ui.add_space(10.0);
+                    notice_banner(ui, vd.notice_tone, &vd.notice, false);
+                }
+
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_button(ui, "Đóng", ButtonVariant::Secondary, !vd.busy, Some(80.0), 32.0)
+                        .clicked()
+                    {
+                        close_dialog = true;
+                    }
+                });
+            });
+
+        if close_dialog {
+            self.vault_dialog = None;
+            return;
+        }
+
+        if let Some(for_export) = pick_folder_for {
+            if let Some(ref mut vd) = self.vault_dialog {
+                vd.busy = true;
+                vd.notice.clear();
+            }
+            let init_dir = if for_export { None } else { Some(snap.active_root) };
+            let tx = self.bg_tx.clone();
+            thread::spawn(move || {
+                let res = pick_local_folder_dialog(init_dir.as_deref());
+                let msg = match res {
+                    Ok(path) => BgMessage::FolderPicked {
+                        path,
+                        error: None,
+                        for_export,
+                    },
+                    Err(e) => BgMessage::FolderPicked {
+                        path: None,
+                        error: Some(e),
+                        for_export,
+                    },
+                };
+                let _ = tx.send(msg);
+            });
+            return;
+        }
+
+        if let Some(root_choice) = save_root_opt {
+            let pw = self
+                .vault_dialog
+                .as_ref()
+                .map(|v| v.password_input.clone())
+                .unwrap_or_default();
+            let pw_opt = (!pw.trim().is_empty()).then_some(pw.as_str());
+            match vault.set_custom_root(root_choice.as_deref(), pw_opt) {
+                Ok(new_path) => {
+                    if let Some(ref mut vd) = self.vault_dialog {
+                        vd.root_input = new_path.to_string_lossy().to_string();
+                        vd.password_input.clear();
+                        vd.notice_tone = StatusTone::Success;
+                        vd.notice = format!("Đã đổi thư mục lưu ảnh sang: {}", new_path.display());
+                    }
+                }
+                Err(err) => {
+                    if let Some(ref mut vd) = self.vault_dialog {
+                        vd.notice_tone = StatusTone::Danger;
+                        vd.notice = err;
+                    }
+                }
+            }
+        }
+
+        if trigger_set_pw
+            && let Some(ref mut vd) = self.vault_dialog
+        {
+            let cur = (!vd.password_input.trim().is_empty()).then_some(vd.password_input.trim());
+            match vault.set_password(vd.new_password_input.trim(), cur) {
+                Ok(()) => {
+                    vd.password_input.clear();
+                    vd.new_password_input.clear();
+                    vd.notice_tone = StatusTone::Success;
+                    vd.notice = "Đã lưu mật khẩu và bật mã hóa AES-256-GCM (.vsimg).".to_string();
+                }
+                Err(err) => {
+                    vd.notice_tone = StatusTone::Danger;
+                    vd.notice = err;
+                }
+            }
+        }
+
+        if trigger_disable_enc
+            && let Some(ref mut vd) = self.vault_dialog
+        {
+            let cur = (!vd.password_input.trim().is_empty()).then_some(vd.password_input.trim());
+            match vault.set_encryption_enabled(false, cur) {
+                Ok(()) => {
+                    vd.password_input.clear();
+                    vd.notice_tone = StatusTone::Success;
+                    vd.notice = "Đã tắt mã hóa ảnh mới (ảnh .vsimg cũ vẫn xem được bình thường).".to_string();
+                }
+                Err(err) => {
+                    vd.notice_tone = StatusTone::Danger;
+                    vd.notice = err;
+                }
+            }
+        }
+
+        if let Some(lock_mode) = trigger_uac {
+            if let Some(ref mut vd) = self.vault_dialog {
+                vd.busy = true;
+                vd.notice.clear();
+            }
+            let root = vault.active_root();
+            let allowed_roots = vault.allowed_roots();
+            let tx = self.bg_tx.clone();
+            thread::spawn(move || {
+                let msg = match launch_uac_vault_action(lock_mode, &root, &allowed_roots) {
+                    Ok(()) => {
+                        let _ = vault.set_ntfs_locked_state(lock_mode);
+                        BgMessage::VaultActionDone {
+                            tone: StatusTone::Success,
+                            message: if lock_mode {
+                                "Đã bật dịch vụ SYSTEM và khóa quyền NTFS trên thư mục ảnh."
+                                    .to_string()
+                            } else {
+                                "Đã mở khóa quyền NTFS trên thư mục ảnh.".to_string()
+                            },
+                        }
+                    }
+                    Err(e) => BgMessage::VaultActionDone {
+                        tone: StatusTone::Warning,
+                        message: e,
+                    },
+                };
+                let _ = tx.send(msg);
+            });
         }
     }
 

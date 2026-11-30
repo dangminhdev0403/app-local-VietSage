@@ -1346,6 +1346,86 @@ fn test_direct_account_login_bind_conflict_replace_and_entitlements() {
 }
 
 #[test]
+fn test_direct_app_login_trusted_web_ticket_handoff() {
+    let dir = test_must(TempDir::new(), "tempdir");
+    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+    let captured_consent = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let consent_log = Arc::clone(&captured_consent);
+    let origin_slot = Arc::new(std::sync::OnceLock::<String>::new());
+    let origin_for_srv = Arc::clone(&origin_slot);
+
+    let (base_url, _) = spawn_mock_vietsage_server(move |method, path, body| match (method, path) {
+        ("POST", "/api/auth/scanner/account/login") => {
+            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let consent = parsed
+                .get("trustedConsent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            consent_log.lock().unwrap().push(consent);
+            (
+                200,
+                json!({
+                    "accessToken": "acc-direct-1",
+                    "refreshToken": "ref-direct-1",
+                    "accessTokenExpiresAt": 4_102_444_800_000.0,
+                    "email": "letan@hotel.vn",
+                    "userId": "user-fd-1",
+                    "sessionId": "sess-direct-1",
+                    "fullName": "Lễ tân",
+                    "roleCode": "HOTEL_FRONTDESK",
+                    "roleName": "Lễ tân",
+                    "trustedWebHandoff": consent,
+                    "hotels": []
+                })
+                .to_string(),
+            )
+        }
+        ("POST", "/api/auth/scanner/account/web-ticket") => {
+            let origin = origin_for_srv.get().cloned().unwrap_or_default();
+            (
+                200,
+                json!({
+                    "url": format!("{origin}/scanner/account/restore#ticket=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                })
+                .to_string(),
+            )
+        }
+        ("DELETE", "/api/auth/scanner/account") => (200, json!({ "success": true }).to_string()),
+        _ => (404, json!({ "error": "Not found" }).to_string()),
+    });
+    let _ = origin_slot.set(base_url.clone());
+
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(Arc::clone(&adapter)),
+            &base_url,
+        ),
+        "runtime",
+    );
+
+    // 1. Login with trusted_consent = false -> trusted_web_handoff stays false
+    let untrusted = test_must(
+        rt.login_with_password_with_consent("letan@hotel.vn", "Secret123!", false),
+        "login untrusted",
+    );
+    assert!(!untrusted.trusted_web_handoff);
+    assert!(rt.logout_account_and_disconnect());
+
+    // 2. Login with trusted_consent = true -> trusted_web_handoff = true & get_web_ticket succeeds
+    let trusted = test_must(
+        rt.login_with_password_with_consent("letan@hotel.vn", "Secret123!", true),
+        "login trusted",
+    );
+    assert!(trusted.trusted_web_handoff);
+    let url = test_must(rt.account_client.get_web_ticket(), "get web ticket");
+    assert!(url.starts_with(&format!("{base_url}/scanner/account/restore#ticket=")));
+    assert_eq!(*captured_consent.lock().unwrap(), vec![false, true]);
+    rt.stop();
+}
+
+#[test]
 fn test_dynamic_feature_revocation_and_outbox_isolation() {
     let dir = test_must(TempDir::new(), "tempdir");
     let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
@@ -3780,4 +3860,231 @@ fn test_camera_runtime_apply_counting_config_switches_live_counter() {
 
     rt.apply_counting_config(CountingMode::Appearance, None);
     assert!(matches!(rt.counter, CounterMode::Appearance(_)));
+}
+
+#[test]
+fn test_telegram_photo_delivery_and_no_local_copy() {
+    use vietsage_station::camera::photos::{
+        PhotoContextStore, PhotoStore, PhotoWriter, TelegramPhotoJob,
+    };
+    use vietsage_station::scanner::workstation_client::WorkstationEnrollment;
+
+    let tmp = test_must(TempDir::new(), "tempdir");
+    let photos_root = tmp.path().join("local-photos");
+    let photo_store = Arc::new(test_must(
+        PhotoStore::new(&photos_root, tmp.path().join("photos.db")),
+        "photo store",
+    ));
+    let outbox = Arc::new(test_must(
+        CameraOutbox::new(tmp.path().join("outbox.db")),
+        "outbox",
+    ));
+    let cred_store = Arc::new(WorkstationCredentialStore::new(
+        tmp.path().join("workstation.dpapi"),
+        Some(Arc::new(MockDpapiAdapter)),
+    ));
+    test_must(
+        cred_store.save_enrollment(&WorkstationEnrollment {
+            token: Some("ws-tele-token".to_string()),
+            hotel_id: Some("hotel-tele-1".to_string()),
+            hotel_name: Some("Khách sạn Tele".to_string()),
+            workstation_id: Some("ws-tele-1".to_string()),
+            base_url: None,
+            account_user_id: Some("u1".to_string()),
+            auth_session_id: Some("s1".to_string()),
+            disabled: false,
+            pending_revocation: false,
+        }),
+        "save enrollment",
+    );
+
+    let uploaded_events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let uploaded_ref = Arc::clone(&uploaded_events);
+    let (base_url, _) = spawn_mock_vietsage_server(move |method, path, body| match (method, path) {
+        ("POST", "/api/camera-events/photo") => {
+            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let evt = parsed.get("eventId").and_then(Value::as_str).unwrap_or("").to_string();
+            let b64 = parsed.get("photoBase64").and_then(Value::as_str).unwrap_or("").to_string();
+            uploaded_ref.lock().unwrap().push((evt, b64));
+            (200, json!({ "success": true, "delivered": true }).to_string())
+        }
+        _ => (404, json!({ "error": "Not found" }).to_string()),
+    });
+
+    let ctx_store = Arc::new(PhotoContextStore::new());
+    ctx_store.update_with_telegram("hotel-tele-1", "ws-tele-1", Vec::new(), Some(true));
+    assert!(ctx_store.is_telegram_photo_enabled("hotel-tele-1", "ws-tele-1"));
+
+    let writer = PhotoWriter::new_with_outbox(Some(Arc::clone(&photo_store)), Some(Arc::clone(&outbox)));
+    let rgb = Arc::<[u8]>::from(vec![128_u8; 4 * 4 * 3]);
+    assert!(writer.submit_telegram(TelegramPhotoJob {
+        event_id: "evt-tele-local-01".to_string(),
+        hotel_id: "hotel-tele-1".to_string(),
+        camera_id: "cam-1".to_string(),
+        captured_at: Utc::now(),
+        direction: Some("IN".to_string()),
+        rgb_bytes: rgb,
+        width: 4,
+        height: 4,
+    }));
+
+    // Wait for background writer thread to compress & enqueue JPEG into transient outbox
+    for _ in 0..50 {
+        if !outbox
+            .due_photos_for_hotel("hotel-tele-1", Utc::now() + chrono::Duration::seconds(1), 5)
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    writer.stop();
+
+    let agent = WorkstationAgent::new(
+        &base_url,
+        cred_store,
+        Arc::new(|_| {}),
+        Duration::from_secs(1),
+        None,
+        Some(Arc::clone(&outbox)),
+    );
+    let sent = test_must(
+        agent.drain_camera_photos(Some(Utc::now() + chrono::Duration::seconds(1)), 10),
+        "drain camera photos",
+    );
+    assert_eq!(sent, 1);
+
+    // Outbox entry deleted immediately after delivery, and no local photo folder/file created
+    assert!(outbox
+        .due_photos_for_hotel("hotel-tele-1", Utc::now() + chrono::Duration::days(1), 10)
+        .unwrap()
+        .is_empty());
+    assert!(!photos_root.exists());
+
+    let recorded = uploaded_events.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "evt-tele-local-01");
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(&recorded[0].1).unwrap();
+    assert!(vietsage_station::camera::photos::is_valid_jpeg(&decoded));
+}
+
+#[test]
+fn test_photo_vault_custom_root_password_encryption_and_export() {
+    use vietsage_station::camera::photo_vault::PhotoVaultManager;
+    use vietsage_station::camera::photos::{is_valid_jpeg, PhotoStore};
+
+    let tmp = TempDir::new().unwrap();
+    let default_root = tmp.path().join("localappdata-images");
+    let legacy_root = tmp.path().join("legacy-desktop-images");
+    let custom_root = tmp.path().join("tenant-vault-images");
+    let export_dir = tmp.path().join("exported-jpegs");
+    let config_path = tmp.path().join("photo_vault.json");
+    let db_path = tmp.path().join("camera_photos.db");
+    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+
+    // 1. Legacy plain JPEG stored before vault password / custom root is still readable via allowed_roots.
+    let legacy_store = PhotoStore::new(&legacy_root, &db_path).unwrap();
+    let rgb = vec![120_u8; 12 * 12 * 3];
+    let legacy_path = legacy_store
+        .save_count_photo(
+            "evt-legacy-01",
+            "hotel-vault",
+            "cam-1",
+            Some(("room-1", "Sảnh")),
+            "Cam Cổng",
+            Utc::now(),
+            &rgb,
+            12,
+            12,
+        )
+        .unwrap();
+    assert_eq!(
+        legacy_path.extension().and_then(|e| e.to_str()),
+        Some("jpg")
+    );
+    drop(legacy_store);
+
+    // 2. Configure vault password + custom storage path.
+    let vault = Arc::new(PhotoVaultManager::new(
+        config_path.clone(),
+        default_root.clone(),
+        &[legacy_root.clone()],
+        Some(Arc::clone(&adapter)),
+    ));
+    vault.set_password("MatKhau!2026", None).unwrap();
+    assert!(vault.has_password());
+    let wrong_change = vault.set_custom_root(Some(&custom_root), Some("sai-mat-khau"));
+    assert!(wrong_change.is_err());
+
+    let applied_root = vault
+        .set_custom_root(Some(&custom_root), Some("MatKhau!2026"))
+        .unwrap();
+    assert_eq!(applied_root, custom_root);
+
+    // Reload PhotoVaultManager from disk and verify config + multi-root resolution.
+    let vault_reloaded = Arc::new(PhotoVaultManager::new(
+        config_path,
+        default_root,
+        &[legacy_root],
+        Some(adapter),
+    ));
+    let store = PhotoStore::new_with_vault(Arc::clone(&vault_reloaded), &db_path).unwrap();
+
+    // Old legacy photo still resolves as JPEG for Web photo-ticket.
+    let legacy_bytes = store
+        .resolve_photo("hotel-vault", "evt-legacy-01")
+        .unwrap()
+        .expect("legacy photo must remain readable");
+    assert!(is_valid_jpeg(&legacy_bytes));
+
+    // New count photo is encrypted as `.vsimg` under custom_root (preserving room/date folder rule).
+    let vsimg_path = store
+        .save_count_photo(
+            "evt-vault-01",
+            "hotel-vault",
+            "cam-1",
+            Some(("room-1", "Sảnh")),
+            "Cam Cổng",
+            Utc::now(),
+            &rgb,
+            12,
+            12,
+        )
+        .unwrap();
+    assert!(vsimg_path.starts_with(&custom_root));
+    assert_eq!(
+        vsimg_path.extension().and_then(|e| e.to_str()),
+        Some("vsimg")
+    );
+    let raw_disk = std::fs::read(&vsimg_path).unwrap();
+    assert!(raw_disk.starts_with(b"VSIMG1\0\0"));
+    assert!(!is_valid_jpeg(&raw_disk));
+
+    // Web photo-ticket resolve_photo decrypts transparently in memory.
+    let decrypted = store
+        .resolve_photo("hotel-vault", "evt-vault-01")
+        .unwrap()
+        .expect("encrypted photo must decrypt for web ticket");
+    assert!(is_valid_jpeg(&decrypted));
+
+    // 3. Password gate prevents disabling encryption or exporting without valid password.
+    assert!(vault_reloaded
+        .set_encryption_enabled(false, Some("wrong-pw"))
+        .is_err());
+    assert!(store
+        .export_photos_to_dir("hotel-vault", Some("wrong-pw"), &export_dir)
+        .is_err());
+
+    let exported = store
+        .export_photos_to_dir("hotel-vault", Some("MatKhau!2026"), &export_dir)
+        .unwrap();
+    assert_eq!(exported, 2);
+    let jpg_count = std::fs::read_dir(&export_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
+        .count();
+    assert_eq!(jpg_count, 2);
 }

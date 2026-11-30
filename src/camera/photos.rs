@@ -15,11 +15,17 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::camera::outbox::CameraOutbox;
+use crate::camera::photo_vault::{
+    service_delete_file, service_read_file, service_write_file, PhotoVaultManager,
+    PHOTO_VAULT_MAGIC,
+};
 use crate::scanner::local_storage::atomic_write_bytes;
 
 pub const PHOTO_RETENTION_DAYS: i64 = 30;
 pub const MAX_PHOTO_JOBS: usize = 64;
 const MAX_JPEG_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_STORED_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const CLEANUP_INTERVAL: StdDuration = StdDuration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +84,7 @@ pub struct PhotoContextStore {
 struct PhotoContextStoreInner {
     hotel_id: String,
     workstation_id: String,
+    telegram_photo_enabled: bool,
     contexts: HashMap<String, PhotoContext>,
 }
 
@@ -105,6 +112,33 @@ impl PhotoContextStore {
         }
     }
 
+    pub fn update_with_telegram(
+        &self,
+        hotel_id: &str,
+        workstation_id: &str,
+        contexts: Vec<PhotoContext>,
+        telegram_photo_enabled: Option<bool>,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.hotel_id = hotel_id.to_string();
+        guard.workstation_id = workstation_id.to_string();
+        if let Some(enabled) = telegram_photo_enabled {
+            guard.telegram_photo_enabled = enabled;
+        }
+        guard.contexts.clear();
+        for ctx in contexts {
+            guard.contexts.insert(ctx.camera_code.clone(), ctx);
+        }
+    }
+
+    #[must_use]
+    pub fn is_telegram_photo_enabled(&self, hotel_id: &str, workstation_id: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.hotel_id == hotel_id
+            && guard.workstation_id == workstation_id
+            && guard.telegram_photo_enabled
+    }
+
     #[must_use]
     pub fn get_confirmed_context(
         &self,
@@ -124,6 +158,7 @@ impl PhotoContextStore {
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.hotel_id.clear();
         guard.workstation_id.clear();
+        guard.telegram_photo_enabled = false;
         guard.contexts.clear();
     }
 }
@@ -216,7 +251,7 @@ pub fn slugify(name: &str, scope_id: Option<&str>) -> String {
     clean
 }
 
-/// Resolve the local photos storage root, avoiding cloud sync roots (OneDrive, etc.).
+/// Resolve the local photos storage root, avoiding exposed Desktop and cloud sync roots.
 #[must_use]
 pub fn resolve_photos_root() -> PathBuf {
     if let Some(custom) = std::env::var_os("VIETSAGE_PHOTOS_ROOT").map(PathBuf::from)
@@ -225,23 +260,24 @@ pub fn resolve_photos_root() -> PathBuf {
         return custom;
     }
 
-    let fallback = std::env::var_os("LOCALAPPDATA")
+    std::env::var_os("LOCALAPPDATA")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("VietSage")
-        .join("images");
+        .join("images")
+}
 
+/// Return legacy `<Desktop>\VietSage\images` path if it already exists, so old photos remain readable.
+#[must_use]
+pub fn legacy_desktop_photos_root() -> Option<PathBuf> {
     #[cfg(windows)]
-    if let Some(desktop) = windows_desktop() {
-        let desktop_images = desktop.join("VietSage").join("images");
-        if safe_photo_path(&desktop_images) {
-            return desktop_images;
-        }
-        if safe_photo_path(&fallback) {
-            offer_desktop_shortcut(&desktop, &fallback);
+    {
+        let desktop = windows_desktop()?;
+        let legacy = desktop.join("VietSage").join("images");
+        if legacy.exists() && safe_photo_path(&legacy) {
+            return Some(legacy);
         }
     }
-
-    fallback
+    None
 }
 
 #[cfg(windows)]
@@ -265,20 +301,6 @@ fn windows_desktop() -> Option<PathBuf> {
     (output.status.success() && path.is_absolute()).then_some(path)
 }
 
-#[cfg(windows)]
-fn offer_desktop_shortcut(desktop: &Path, target: &Path) {
-    let link = desktop.join("VietSage.lnk");
-    if desktop.join("VietSage").exists() || fs::symlink_metadata(&link).is_ok() {
-        return;
-    }
-    let _ = windows_powershell()
-        .arg("$shell = New-Object -ComObject WScript.Shell; $link = $shell.CreateShortcut($env:VIETSAGE_PHOTO_SHORTCUT); $link.TargetPath = $env:VIETSAGE_PHOTO_TARGET; $link.Save()")
-        .env("VIETSAGE_PHOTO_SHORTCUT", link)
-        .env("VIETSAGE_PHOTO_TARGET", target.parent().unwrap_or(target))
-        .stdout(std::process::Stdio::null())
-        .status();
-}
-
 fn is_reparse_point(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -292,7 +314,8 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn safe_photo_path(path: &Path) -> bool {
+#[must_use]
+pub fn safe_photo_path(path: &Path) -> bool {
     if !path.is_absolute()
         || path.components().any(|component| match component {
             Component::ParentDir => true,
@@ -341,17 +364,32 @@ fn safe_photo_path(path: &Path) -> bool {
 
 pub struct PhotoStore {
     pub root: PathBuf,
+    vault: Option<Arc<PhotoVaultManager>>,
     conn: Mutex<Connection>,
 }
 
 impl PhotoStore {
     pub fn new(root: impl AsRef<Path>, db_path: impl AsRef<Path>) -> Result<Self, String> {
-        let root_buf = root.as_ref().to_path_buf();
-        let db_buf = db_path.as_ref().to_path_buf();
-        if let Some(parent) = db_buf.parent() {
+        Self::open_internal(root.as_ref().to_path_buf(), None, db_path.as_ref())
+    }
+
+    pub fn new_with_vault(
+        vault: Arc<PhotoVaultManager>,
+        db_path: impl AsRef<Path>,
+    ) -> Result<Self, String> {
+        let root = vault.active_root();
+        Self::open_internal(root, Some(vault), db_path.as_ref())
+    }
+
+    fn open_internal(
+        root_buf: PathBuf,
+        vault: Option<Arc<PhotoVaultManager>>,
+        db_path: &Path,
+    ) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let conn = Connection::open(&db_buf)
+        let conn = Connection::open(db_path)
             .map_err(|e| format!("Không mở được SQLite photo store: {e}"))?;
 
         conn.execute_batch(
@@ -377,11 +415,31 @@ impl PhotoStore {
 
         Ok(Self {
             root: root_buf,
+            vault,
             conn: Mutex::new(conn),
         })
     }
 
-    /// Save confirmed count RGB frame as JPEG in Desktop folder structure.
+    #[must_use]
+    pub fn active_root(&self) -> PathBuf {
+        self.vault
+            .as_ref()
+            .map_or_else(|| self.root.clone(), |v| v.active_root())
+    }
+
+    fn is_under_allowed_root(&self, path: &Path) -> bool {
+        if let Some(ref vault) = self.vault {
+            vault.allowed_roots().iter().any(|r| path.starts_with(r))
+        } else {
+            path.starts_with(&self.root)
+        }
+    }
+
+    fn is_ntfs_locked(&self) -> bool {
+        self.vault.as_ref().is_some_and(|v| v.is_ntfs_locked())
+    }
+
+    /// Save confirmed count RGB frame as JPEG (or encrypted `.vsimg`) in managed folder structure.
     #[allow(clippy::too_many_arguments)]
     pub fn save_count_photo(
         &self,
@@ -416,22 +474,22 @@ impl PhotoStore {
         let date_folder = local_dt.format("%Y-%m-%d").to_string();
         let time_prefix = local_dt.format("%H-%M-%S").to_string();
 
-        let filename = format!("{time_prefix}-{camera_slug}-{event_id}.jpg");
-        // Encode to JPEG in memory
-        let mut jpeg_bytes = Vec::new();
-        let mut encoder =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 85);
-        encoder
-            .encode(rgb_bytes, width, height, image::ExtendedColorType::Rgb8)
-            .map_err(|e| format!("Không mã hóa được hình ảnh JPEG: {e}"))?;
+        let jpeg_bytes = encode_rgb_to_jpeg(rgb_bytes, width, height)?;
+        let (stored_bytes, is_encrypted) = match self.vault {
+            Some(ref vault) => vault.seal_photo_bytes(event_id, &jpeg_bytes)?,
+            None => (jpeg_bytes, false),
+        };
+        let ext = if is_encrypted { "vsimg" } else { "jpg" };
+        let filename = format!("{time_prefix}-{camera_slug}-{event_id}.{ext}");
 
         let expires_at = captured_at + Duration::days(PHOTO_RETENTION_DAYS);
         let captured_str = captured_at.to_rfc3339_opts(SecondsFormat::Micros, true);
         let expires_str = expires_at.to_rfc3339_opts(SecondsFormat::Micros, true);
 
+        let active_root = self.active_root();
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let folder = claim_photo_directory(&conn, label, &scope)?;
-        let file_path = self.root.join(folder).join(date_folder).join(filename);
+        let file_path = active_root.join(folder).join(date_folder).join(filename);
         if !safe_photo_path(&file_path) {
             return Err("Thư mục ảnh không nằm trên ổ cục bộ an toàn".to_string());
         }
@@ -463,8 +521,13 @@ impl PhotoStore {
             if changed == 0 {
                 return Err("Mã sự kiện ảnh thuộc khách sạn khác".to_string());
             }
-            atomic_write_bytes(&file_path, &jpeg_bytes)
-                .map_err(|e| format!("Không ghi được tệp ảnh: {e}"))
+            if self.is_ntfs_locked() {
+                service_write_file(&file_path, &stored_bytes)
+                    .map_err(|e| format!("Không ghi được tệp ảnh qua dịch vụ bảo vệ: {e}"))
+            } else {
+                atomic_write_bytes(&file_path, &stored_bytes)
+                    .map_err(|e| format!("Không ghi được tệp ảnh: {e}"))
+            }
         })?;
 
         Ok(file_path)
@@ -494,7 +557,7 @@ impl PhotoStore {
                 return Ok(None);
             }
             let path = PathBuf::from(path);
-            if let Some(bytes) = self.read_photo(&path) {
+            if let Some(bytes) = self.read_photo_for_event(event_id, &path) {
                 return Ok(Some(bytes));
             }
         }
@@ -527,27 +590,128 @@ impl PhotoStore {
     /// Check that a file is within managed root and is not a reparse point or symlink.
     #[must_use]
     pub fn is_safe_managed_file(&self, path: &Path) -> bool {
-        path.starts_with(&self.root) && safe_photo_path(path) && path.is_file()
+        self.is_under_allowed_root(path) && safe_photo_path(path) && path.is_file()
     }
 
-    fn read_photo(&self, path: &Path) -> Option<Vec<u8>> {
-        if !self.is_safe_managed_file(path) {
+    fn read_raw_managed_bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        if !self.is_under_allowed_root(path) || !safe_photo_path(path) {
+            return None;
+        }
+        if self.is_ntfs_locked()
+            && let Ok(Some(bytes)) = service_read_file(path)
+        {
+            return (bytes.len() as u64 <= MAX_STORED_FILE_BYTES).then_some(bytes);
+        }
+        if !path.is_file() {
             return None;
         }
         let mut bytes = Vec::new();
-        fs::File::open(path).ok()?.take(MAX_JPEG_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        fs::File::open(path)
+            .ok()?
+            .take(MAX_STORED_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= MAX_STORED_FILE_BYTES).then_some(bytes)
+    }
+
+    fn read_photo_for_event(&self, event_id: &str, path: &Path) -> Option<Vec<u8>> {
+        let raw = self.read_raw_managed_bytes(path)?;
+        let plain = if raw.starts_with(PHOTO_VAULT_MAGIC) {
+            let vault = self.vault.as_ref()?;
+            vault.unseal_photo_bytes(event_id, &raw).ok()?
+        } else {
+            raw
+        };
+        (plain.len() as u64 <= MAX_JPEG_BYTES && is_valid_jpeg(&plain)).then_some(plain)
+    }
+
+    fn read_photo(&self, path: &Path) -> Option<Vec<u8>> {
+        let bytes = self.read_raw_managed_bytes(path)?;
         (bytes.len() as u64 <= MAX_JPEG_BYTES && is_valid_jpeg(&bytes)).then_some(bytes)
+    }
+
+    /// Export managed (decrypted) JPEG photos for a hotel to a user-selected directory.
+    pub fn export_photos_to_dir(
+        &self,
+        hotel_id: &str,
+        password: Option<&str>,
+        export_dir: &Path,
+    ) -> Result<usize, String> {
+        if !safe_photo_path(export_dir) {
+            return Err("Thư mục xuất ảnh phải nằm trên ổ đĩa cục bộ an toàn.".to_string());
+        }
+        if let Some(ref vault) = self.vault
+            && vault.has_password()
+        {
+            let pw = password
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Vui lòng nhập mật khẩu kho ảnh để xuất ảnh.".to_string())?;
+            let _ = vault.verify_password(pw)?;
+        }
+        fs::create_dir_all(export_dir)
+            .map_err(|e| format!("Không tạo được thư mục xuất ảnh: {e}"))?;
+
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_id, file_path, captured_at FROM managed_camera_photos WHERE hotel_id = ?1 ORDER BY captured_at DESC",
+            )
+            .map_err(|e| format!("Lỗi truy vấn kho ảnh: {e}"))?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(params![hotel_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| format!("Lỗi đọc danh sách ảnh: {e}"))?
+            .flatten()
+            .collect();
+
+        let mut exported = 0_usize;
+        for (event_id, file_path, captured_at) in rows {
+            let src = PathBuf::from(&file_path);
+            let Some(raw) = self.read_raw_managed_bytes(&src) else {
+                continue;
+            };
+            let plain = if raw.starts_with(PHOTO_VAULT_MAGIC) {
+                let Some(ref vault) = self.vault else {
+                    continue;
+                };
+                if let Some(pw) = password.map(str::trim).filter(|s| !s.is_empty()) {
+                    let Ok(p) = vault.unseal_photo_bytes_with_password(&event_id, &raw, pw) else {
+                        continue;
+                    };
+                    p
+                } else {
+                    let Ok(p) = vault.unseal_photo_bytes(&event_id, &raw) else {
+                        continue;
+                    };
+                    p
+                }
+            } else {
+                raw
+            };
+            if !is_valid_jpeg(&plain) {
+                continue;
+            }
+            let date_prefix = captured_at.get(..10).unwrap_or("photo");
+            let dest = export_dir.join(format!("{date_prefix}-{event_id}.jpg"));
+            if atomic_write_bytes(&dest, &plain).is_ok() {
+                exported += 1;
+            }
+        }
+        Ok(exported)
     }
 
     /// Scan `khoi-phuc` directories (at root or under room/camera folders) for matching event ID filename.
     fn find_in_khoi_phuc(&self, event_id: &str) -> Option<(PathBuf, Vec<u8>)> {
         let search_suffix = format!("-{event_id}.jpg").to_ascii_lowercase();
-        if !safe_photo_path(&self.root) {
+        let active_root = self.active_root();
+        if !safe_photo_path(&active_root) {
             return None;
         }
-        let entries = fs::read_dir(&self.root).ok()?;
-        let directories = std::iter::once(self.root.join("khoi-phuc")).chain(
-            entries.flatten().map(|entry| entry.path().join("khoi-phuc"))
+        let entries = fs::read_dir(&active_root).ok()?;
+        let directories = std::iter::once(active_root.join("khoi-phuc")).chain(
+            entries.flatten().map(|entry| entry.path().join("khoi-phuc")),
         );
         for restore_dir in directories {
             if !safe_photo_path(&restore_dir) {
@@ -601,10 +765,14 @@ impl PhotoStore {
         let mut deleted_count = 0;
         for (event_id, file_path) in expired {
             let p = PathBuf::from(&file_path);
-            if !p.starts_with(&self.root) || !safe_photo_path(&p) {
+            if !self.is_under_allowed_root(&p) || !safe_photo_path(&p) {
                 continue;
             }
-            if let Err(err) = fs::remove_file(&p)
+            if self.is_ntfs_locked() {
+                if service_delete_file(&p).is_err() {
+                    continue;
+                }
+            } else if let Err(err) = fs::remove_file(&p)
                 && err.kind() != ErrorKind::NotFound
             {
                 continue;
@@ -643,6 +811,16 @@ fn claim_photo_directory(conn: &Connection, name: &str, scope: &str) -> Result<S
     Err("Tên thư mục ảnh bị trùng".to_string())
 }
 
+/// Encode raw RGB8 pixels to JPEG bytes in memory.
+pub fn encode_rgb_to_jpeg(rgb_bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut jpeg_bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 85);
+    encoder
+        .encode(rgb_bytes, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("Không mã hóa được hình ảnh JPEG: {e}"))?;
+    Ok(jpeg_bytes)
+}
+
 /// Validate that raw bytes conform to minimal JPEG SOI/EOI structure.
 #[must_use]
 pub fn is_valid_jpeg(bytes: &[u8]) -> bool {
@@ -664,14 +842,34 @@ pub struct SavePhotoJob {
     pub height: u32,
 }
 
+pub struct TelegramPhotoJob {
+    pub event_id: String,
+    pub hotel_id: String,
+    pub camera_id: String,
+    pub captured_at: DateTime<Utc>,
+    pub direction: Option<String>,
+    pub rgb_bytes: Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+}
+
+enum WriterTask {
+    SaveLocal(SavePhotoJob),
+    EnqueueTelegram(TelegramPhotoJob),
+}
+
 pub struct PhotoWriter {
-    sender: SyncSender<SavePhotoJob>,
+    sender: SyncSender<WriterTask>,
     stopped: Arc<AtomicBool>,
 }
 
 impl PhotoWriter {
     pub fn new(store: Arc<PhotoStore>) -> Self {
-        let (tx, rx) = sync_channel::<SavePhotoJob>(MAX_PHOTO_JOBS);
+        Self::new_with_outbox(Some(store), None)
+    }
+
+    pub fn new_with_outbox(store: Option<Arc<PhotoStore>>, outbox: Option<Arc<CameraOutbox>>) -> Self {
+        let (tx, rx) = sync_channel::<WriterTask>(MAX_PHOTO_JOBS);
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_worker = Arc::clone(&stopped);
 
@@ -679,25 +877,47 @@ impl PhotoWriter {
             let mut last_cleanup = Instant::now();
             while !stopped_worker.load(Ordering::Relaxed) {
                 if last_cleanup.elapsed() >= CLEANUP_INTERVAL {
-                    let _ = store.cleanup_expired_photos(Utc::now());
+                    if let Some(ref photo_store) = store {
+                        let _ = photo_store.cleanup_expired_photos(Utc::now());
+                    }
                     last_cleanup = Instant::now();
                 }
-                let job = match rx.recv_timeout(CLEANUP_INTERVAL.saturating_sub(last_cleanup.elapsed())) {
-                    Ok(job) => job,
+                let task = match rx.recv_timeout(CLEANUP_INTERVAL.saturating_sub(last_cleanup.elapsed())) {
+                    Ok(task) => task,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
-                let _ = store.save_count_photo(
-                    &job.event_id,
-                    &job.hotel_id,
-                    &job.camera_id,
-                    job.room.as_ref().map(|room| (room.id.as_str(), room.name.as_str())),
-                    &job.camera_name,
-                    job.captured_at,
-                    &job.rgb_bytes,
-                    job.width,
-                    job.height,
-                );
+                match task {
+                    WriterTask::SaveLocal(job) => {
+                        if let Some(ref photo_store) = store {
+                            let _ = photo_store.save_count_photo(
+                                &job.event_id,
+                                &job.hotel_id,
+                                &job.camera_id,
+                                job.room.as_ref().map(|room| (room.id.as_str(), room.name.as_str())),
+                                &job.camera_name,
+                                job.captured_at,
+                                &job.rgb_bytes,
+                                job.width,
+                                job.height,
+                            );
+                        }
+                    }
+                    WriterTask::EnqueueTelegram(job) => {
+                        if let Some(ref cam_outbox) = outbox
+                            && let Ok(jpeg_bytes) = encode_rgb_to_jpeg(&job.rgb_bytes, job.width, job.height)
+                        {
+                            let _ = cam_outbox.enqueue_photo(
+                                &job.hotel_id,
+                                &job.event_id,
+                                &job.camera_id,
+                                job.captured_at,
+                                job.direction.as_deref(),
+                                &jpeg_bytes,
+                            );
+                        }
+                    }
+                }
             }
         });
 
@@ -713,7 +933,15 @@ impl PhotoWriter {
         if self.stopped.load(Ordering::Relaxed) {
             return false;
         }
-        self.sender.try_send(job).is_ok()
+        self.sender.try_send(WriterTask::SaveLocal(job)).is_ok()
+    }
+
+    /// Queue a JPEG-compressed snapshot for transient Telegram delivery without keeping a local copy.
+    pub fn submit_telegram(&self, job: TelegramPhotoJob) -> bool {
+        if self.stopped.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.sender.try_send(WriterTask::EnqueueTelegram(job)).is_ok()
     }
 
     pub fn stop(&self) {

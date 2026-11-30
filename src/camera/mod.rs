@@ -4,6 +4,7 @@ pub mod geometry;
 pub mod inventory;
 pub mod live;
 pub mod outbox;
+pub mod photo_vault;
 pub mod photos;
 pub mod profiles;
 pub mod relay;

@@ -371,6 +371,7 @@ impl CaptureSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let proc_arc = Arc::clone(&self.child_proc);
+        let finished = Arc::clone(&self.finished);
         thread::spawn(move || {
             let start = std::time::Instant::now();
             while start.elapsed() < Duration::from_secs(3) {
@@ -381,6 +382,7 @@ impl CaptureSession {
                     .and_then(|c| c.try_wait().ok().flatten())
                     .is_some();
                 if done {
+                    finished.store(true, Ordering::Relaxed);
                     return;
                 }
                 thread::sleep(Duration::from_millis(100));
@@ -392,6 +394,27 @@ impl CaptureSession {
                 let _ = c.kill();
                 let _ = c.wait();
             }
+            finished.store(true, Ordering::Relaxed);
+        });
+    }
+
+    pub fn force_kill(&self) {
+        self.ending.store(true, Ordering::Relaxed);
+        self.child_stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let proc_arc = Arc::clone(&self.child_proc);
+        let finished = Arc::clone(&self.finished);
+        thread::spawn(move || {
+            if let Some(ref mut c) = *proc_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            finished.store(true, Ordering::Relaxed);
         });
     }
 }

@@ -64,6 +64,18 @@ pub struct PendingCameraEvent {
     pub next_attempt_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCameraPhoto {
+    pub event_id: String,
+    pub hotel_id: String,
+    pub camera_id: String,
+    pub occurred_at: DateTime<Utc>,
+    pub direction: Option<String>,
+    pub jpeg_bytes: Vec<u8>,
+    pub attempts: i64,
+    pub next_attempt_at: DateTime<Utc>,
+}
+
 pub struct CameraOutbox {
     pub database_path: PathBuf,
     conn: Mutex<Connection>,
@@ -105,6 +117,18 @@ impl CameraOutbox {
             );
             CREATE INDEX IF NOT EXISTS idx_daily_camera_captures_date
             ON daily_camera_captures (local_date);
+            CREATE TABLE IF NOT EXISTS camera_photo_outbox (
+                event_id TEXT PRIMARY KEY,
+                hotel_id TEXT NOT NULL,
+                camera_id TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                direction TEXT,
+                jpeg_bytes BLOB NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS camera_photo_outbox_due
+            ON camera_photo_outbox (hotel_id, next_attempt_at, occurred_at, event_id);
             ",
         )
         .map_err(|e| format!("Không khởi tạo được bảng camera_outbox: {e}"))?;
@@ -149,17 +173,26 @@ impl CameraOutbox {
 
     pub fn clear_all_pending(&self) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
-        conn.execute("DELETE FROM camera_outbox WHERE delivered_at IS NULL", [])
-            .map_err(|e| format!("Không xóa được hàng đợi camera cũ: {e}"))
+        let removed = conn
+            .execute("DELETE FROM camera_outbox WHERE delivered_at IS NULL", [])
+            .map_err(|e| format!("Không xóa được hàng đợi camera cũ: {e}"))?;
+        let _ = conn.execute("DELETE FROM camera_photo_outbox", []);
+        Ok(removed)
     }
 
     pub fn clear_other_hotels(&self, active_hotel_id: &str) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
-        conn.execute(
-            "DELETE FROM camera_outbox WHERE delivered_at IS NULL AND hotel_id != ?1",
+        let removed = conn
+            .execute(
+                "DELETE FROM camera_outbox WHERE delivered_at IS NULL AND hotel_id != ?1",
+                params![active_hotel_id],
+            )
+            .map_err(|e| format!("Không cô lập được hàng đợi camera theo khách sạn: {e}"))?;
+        let _ = conn.execute(
+            "DELETE FROM camera_photo_outbox WHERE hotel_id != ?1",
             params![active_hotel_id],
-        )
-        .map_err(|e| format!("Không cô lập được hàng đợi camera theo khách sạn: {e}"))
+        );
+        Ok(removed)
     }
 
     pub fn enqueue(
@@ -554,6 +587,118 @@ impl CameraOutbox {
             )
             .map_err(|e| format!("Outbox ack failed: {e}"))?;
         Ok(changed == 1)
+    }
+
+    pub fn enqueue_photo(
+        &self,
+        hotel_id: &str,
+        event_id: &str,
+        camera_id: &str,
+        occurred_at: DateTime<Utc>,
+        direction: Option<&str>,
+        jpeg_bytes: &[u8],
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        let ts = utc_timestamp(occurred_at);
+        conn.execute(
+            "INSERT INTO camera_photo_outbox (
+                event_id, hotel_id, camera_id, occurred_at, direction, jpeg_bytes, next_attempt_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT (event_id) DO NOTHING",
+            params![event_id, hotel_id, camera_id, ts, direction, jpeg_bytes, utc_timestamp(Utc::now())],
+        )
+        .map_err(|e| format!("Không xếp hàng đợi ảnh camera: {e}"))?;
+        Ok(())
+    }
+
+    pub fn due_photos_for_hotel(
+        &self,
+        hotel_id: &str,
+        now: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<PendingCameraPhoto>, String> {
+        if limit < 1 {
+            return Err("Limit must be a positive integer".to_string());
+        }
+        let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_id, hotel_id, camera_id, occurred_at, direction, jpeg_bytes, attempts, next_attempt_at
+                 FROM camera_photo_outbox
+                 WHERE hotel_id = ?1 AND next_attempt_at <= ?2
+                 ORDER BY next_attempt_at, occurred_at, event_id
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("Photo outbox query failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![hotel_id, utc_timestamp(now), limit], |row| {
+                let occ: String = row.get(3)?;
+                let next_str: String = row.get(7)?;
+                Ok(PendingCameraPhoto {
+                    event_id: row.get(0)?,
+                    hotel_id: row.get(1)?,
+                    camera_id: row.get(2)?,
+                    occurred_at: parse_utc(&occ).unwrap_or(now),
+                    direction: row.get(4)?,
+                    jpeg_bytes: row.get(5)?,
+                    attempts: row.get(6)?,
+                    next_attempt_at: parse_utc(&next_str).unwrap_or(now),
+                })
+            })
+            .map_err(|e| format!("Photo outbox read failed: {e}"))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("Photo outbox row error: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn acknowledge_photo(&self, event_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        let removed = conn
+            .execute(
+                "DELETE FROM camera_photo_outbox WHERE event_id = ?1",
+                params![event_id],
+            )
+            .map_err(|e| format!("Không xóa được ảnh tạm khỏi outbox: {e}"))?;
+        Ok(removed == 1)
+    }
+
+    pub fn retry_photo(&self, event_id: &str, now: DateTime<Utc>) -> Result<(), String> {
+        let now_str = utc_timestamp(now);
+        let now_parsed = parse_utc(&now_str)?;
+        let mut conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("Photo outbox retry tx failed: {e}"))?;
+        let attempts: Option<i64> = tx
+            .query_row(
+                "SELECT attempts FROM camera_photo_outbox WHERE event_id = ?1",
+                params![event_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Photo outbox retry lookup failed: {e}"))?;
+        let Some(att) = attempts else {
+            return Ok(());
+        };
+        if att >= 20 {
+            let _ = tx.execute(
+                "DELETE FROM camera_photo_outbox WHERE event_id = ?1",
+                params![event_id],
+            );
+        } else {
+            let idx = (att.max(0) as usize).min(RETRY_DELAYS_SECONDS.len() - 1);
+            let next_attempt = now_parsed + Duration::seconds(RETRY_DELAYS_SECONDS[idx]);
+            let _ = tx.execute(
+                "UPDATE camera_photo_outbox SET attempts = attempts + 1, next_attempt_at = ?1 WHERE event_id = ?2",
+                params![utc_timestamp(next_attempt), event_id],
+            );
+        }
+        tx.commit()
+            .map_err(|e| format!("Photo outbox retry commit failed: {e}"))?;
+        Ok(())
     }
 }
 

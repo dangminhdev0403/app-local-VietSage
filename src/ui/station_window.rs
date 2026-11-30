@@ -1,10 +1,12 @@
 //! Unified eframe/egui window for VietSage Trạm lễ tân (Máy quét CCCD + Camera) with Windows Tray.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::env;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -48,6 +50,103 @@ pub enum UiCommand {
     Show(Option<StationTab>),
 }
 
+/// Thread-safe handle used to unhide/restore the Win32 viewport when `eframe`
+/// is hidden to the system tray (on Windows, `RedrawWindow` skips `WM_PAINT`
+/// while `!WS_VISIBLE`, so `App::update` never runs until the HWND is shown).
+#[derive(Default)]
+pub struct WindowWakeHandle {
+    #[cfg(windows)]
+    hwnd: AtomicIsize,
+    needs_visible_sync: AtomicBool,
+    egui_ctx: Mutex<Option<egui::Context>>,
+}
+
+impl WindowWakeHandle {
+    pub fn bind(&self, ctx: &egui::Context, local_dev: bool) {
+        *self
+            .egui_ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
+        #[cfg(windows)]
+        if self.hwnd.load(Ordering::Acquire) == 0
+            && let Some(hwnd) = find_own_window_hwnd(local_dev)
+        {
+            self.hwnd.store(hwnd, Ordering::Release);
+        }
+        #[cfg(not(windows))]
+        let _ = local_dev;
+    }
+
+    #[must_use]
+    pub fn has_hwnd(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.hwnd.load(Ordering::Acquire) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw == 0 {
+                return false;
+            }
+            let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+            // SAFETY: `hwnd` is a live window handle belonging to this process's UI thread.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0
+                    && windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd) == 0
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
+    pub fn take_needs_visible_sync(&self) -> bool {
+        self.needs_visible_sync.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn wake(&self) {
+        self.needs_visible_sync.store(true, Ordering::Release);
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+                // SAFETY: `hwnd` belongs to this application's root window; `ShowWindowAsync`
+                // safely posts the show/restore command across threads without blocking.
+                unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
+                    };
+                    let cmd = if IsIconic(hwnd) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    };
+                    ShowWindowAsync(hwnd, cmd);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        if let Some(ref ctx) = *self
+            .egui_ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            ctx.request_repaint();
+        }
+    }
+}
+
 enum ActionResult {
     Notice(StatusTone, String),
     Finished(String),
@@ -66,23 +165,41 @@ struct TrayMenuState {
     update_ready: bool,
 }
 
-struct TrayHandles {
-    tray: TrayIcon,
-    state: TrayMenuState,
+#[derive(Clone)]
+struct TrayMenuIds {
     id_open: MenuId,
     id_tab_scanner: Option<MenuId>,
     id_tab_camera: Option<MenuId>,
     id_connect: Option<MenuId>,
     id_auto_open: Option<MenuId>,
-    item_auto_open: Option<CheckMenuItem>,
     id_account_connect: Option<MenuId>,
     id_account_logout: Option<MenuId>,
     id_check_hn212: Option<MenuId>,
     id_startup: Option<MenuId>,
-    item_startup: Option<CheckMenuItem>,
     id_disconnect: Option<MenuId>,
     id_check_update: Option<MenuId>,
     id_exit: MenuId,
+}
+
+struct TrayHandles {
+    tray: TrayIcon,
+    state: TrayMenuState,
+    ids: TrayMenuIds,
+    item_auto_open: Option<CheckMenuItem>,
+    item_startup: Option<CheckMenuItem>,
+}
+
+type SharedTray = Rc<RefCell<Option<TrayHandles>>>;
+
+thread_local! {
+    static TRAY_THREAD_REF: RefCell<Option<Weak<RefCell<Option<TrayHandles>>>>> = const { RefCell::new(None) };
+}
+
+struct HiddenExitContext {
+    camera_stop: Arc<AtomicBool>,
+    camera_panel: Arc<Mutex<CameraPanel>>,
+    scanner: Arc<ScannerRuntime>,
+    exiting: AtomicBool,
 }
 
 pub struct StationApp {
@@ -127,6 +244,7 @@ pub struct StationApp {
     login_email: String,
     login_password: String,
     show_password: bool,
+    login_trusted_pc: bool,
     busy: HashSet<String>,
     confirm_disconnect: bool,
     confirm_logout: bool,
@@ -145,7 +263,11 @@ pub struct StationApp {
     action_tx: Sender<ActionResult>,
     action_rx: Receiver<ActionResult>,
     ui_cmd_rx: Receiver<UiCommand>,
-    tray: Option<TrayHandles>,
+    tray_ev_rx: Receiver<TrayIconEvent>,
+    menu_ev_rx: Receiver<MenuEvent>,
+    wake_handle: Arc<WindowWakeHandle>,
+    tray_exit_id: Arc<Mutex<Option<MenuId>>>,
+    tray: SharedTray,
 }
 
 impl StationApp {
@@ -156,7 +278,10 @@ impl StationApp {
         is_silent_start: bool,
         ui_cmd_rx: Receiver<UiCommand>,
         pending_update: Arc<Mutex<Option<PendingUpdateLaunch>>>,
+        wake_handle: Arc<WindowWakeHandle>,
     ) -> Self {
+        let local_dev = is_local_dev_mode();
+        wake_handle.bind(&cc.egui_ctx, local_dev);
         configure_fonts_and_style(&cc.egui_ctx);
         let brand_logo = load_brand_logo_texture(&cc.egui_ctx);
         let bg_texture = Some(create_botanical_bg_texture(&cc.egui_ctx));
@@ -170,6 +295,10 @@ impl StationApp {
             .with_photo_support(
                 Some(Arc::clone(&scanner.photo_context_store)),
                 scanner.photo_writer.clone(),
+            )
+            .with_photo_vault(
+                Some(Arc::clone(&scanner.photo_vault)),
+                scanner.photo_store.clone(),
             ),
         ));
         let camera_stop = Arc::new(AtomicBool::new(false));
@@ -197,20 +326,93 @@ impl StationApp {
                 thread::sleep(Duration::from_millis(if active { 33 } else { 120 }));
             }
         });
-        let local_dev = is_local_dev_mode();
         let hide_startup_toggle =
             local_dev || env::var("VIETSAGE_SCANNER_LOCAL_TEST").as_deref() == Ok("1");
         let auto_open_enabled = scanner.account_settings.load().auto_open_on_foreground;
         let startup_enabled = !hide_startup_toggle && is_startup_enabled();
         let last_update_outcome = scanner.updater.startup_housekeeping();
         let update_snapshot = scanner.updater.snapshot();
-        let tray = create_tray(
+
+        let (tray_ev_tx, tray_ev_rx) = mpsc::channel::<TrayIconEvent>();
+        let (menu_ev_tx, menu_ev_rx) = mpsc::channel::<MenuEvent>();
+        let tray_exit_id: Arc<Mutex<Option<MenuId>>> = Arc::new(Mutex::new(None));
+
+        let wake_tray = Arc::clone(&wake_handle);
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+            let should_wake = matches!(
+                ev,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            );
+            let _ = tray_ev_tx.send(ev);
+            if should_wake {
+                wake_tray.wake();
+            }
+        }));
+
+        let wake_menu = Arc::clone(&wake_handle);
+        let exit_id_ref = Arc::clone(&tray_exit_id);
+        let hidden_exit = Arc::new(HiddenExitContext {
+            camera_stop: Arc::clone(&camera_stop),
+            camera_panel: Arc::clone(&camera_panel),
+            scanner: Arc::clone(&scanner),
+            exiting: AtomicBool::new(false),
+        });
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            let is_exit = exit_id_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                == Some(&ev.id);
+            if is_exit && !wake_menu.is_visible() {
+                if !hidden_exit.exiting.swap(true, Ordering::AcqRel) {
+                    TRAY_THREAD_REF.with(|cell| {
+                        if let Some(weak) = cell.borrow().as_ref()
+                            && let Some(rc) = weak.upgrade()
+                            && let Some(ref th) = *rc.borrow()
+                        {
+                            let _ = th.tray.set_visible(false);
+                        }
+                    });
+                    let exit_ctx = Arc::clone(&hidden_exit);
+                    thread::spawn(move || {
+                        exit_ctx.camera_stop.store(true, Ordering::Release);
+                        exit_ctx
+                            .camera_panel
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .shutdown();
+                        exit_ctx.scanner.stop();
+                        std::process::exit(0);
+                    });
+                }
+                return;
+            }
+            let _ = menu_ev_tx.send(ev);
+            wake_menu.wake();
+        }));
+
+        let tray_handles = create_tray(
             auto_open_enabled,
             startup_enabled,
             hide_startup_toggle,
             update_snapshot.enabled,
         )
         .ok();
+        if let Some(ref th) = tray_handles {
+            *tray_exit_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(th.ids.id_exit.clone());
+        }
+        let tray: SharedTray = Rc::new(RefCell::new(tray_handles));
+        TRAY_THREAD_REF.with(|cell| {
+            *cell.borrow_mut() = Some(Rc::downgrade(&tray));
+        });
 
         let mut app = Self {
             scanner,
@@ -250,6 +452,7 @@ impl StationApp {
             login_email: String::new(),
             login_password: String::new(),
             show_password: false,
+            login_trusted_pc: true,
             busy: HashSet::new(),
             confirm_disconnect: false,
             confirm_logout: false,
@@ -265,6 +468,10 @@ impl StationApp {
             action_tx,
             action_rx,
             ui_cmd_rx,
+            tray_ev_rx,
+            menu_ev_rx,
+            wake_handle,
+            tray_exit_id,
             tray,
         };
         if let Some(outcome) = last_update_outcome {
@@ -501,7 +708,8 @@ impl StationApp {
     }
 
     fn sync_tray_menu(&mut self) {
-        let Some(ref mut tray) = self.tray else {
+        let mut tray_guard = self.tray.borrow_mut();
+        let Some(ref mut tray) = *tray_guard else {
             return;
         };
         let next_state = TrayMenuState {
@@ -522,20 +730,13 @@ impl StationApp {
         tray.tray.set_menu(Some(Box::new(built.menu)));
         let _ = tray.tray.set_tooltip(Some(tray_tooltip(next_state)));
         tray.state = next_state;
-        tray.id_open = built.id_open;
-        tray.id_tab_scanner = built.id_tab_scanner;
-        tray.id_tab_camera = built.id_tab_camera;
-        tray.id_connect = built.id_connect;
-        tray.id_auto_open = built.id_auto_open;
+        *self
+            .tray_exit_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(built.ids.id_exit.clone());
+        tray.ids = built.ids;
         tray.item_auto_open = built.item_auto_open;
-        tray.id_account_connect = built.id_account_connect;
-        tray.id_account_logout = built.id_account_logout;
-        tray.id_check_hn212 = built.id_check_hn212;
-        tray.id_startup = built.id_startup;
         tray.item_startup = built.item_startup;
-        tray.id_disconnect = built.id_disconnect;
-        tray.id_check_update = built.id_check_update;
-        tray.id_exit = built.id_exit;
     }
 
     fn run_bg_action<F>(&mut self, key: &'static str, clear_notice: bool, work: F)
@@ -563,8 +764,9 @@ impl StationApp {
     fn run_login_with_password(&mut self) {
         let email = self.login_email.trim().to_string();
         let password = std::mem::take(&mut self.login_password);
+        let trusted_consent = self.login_trusted_pc;
         self.run_bg_action("account_login", true, move |scanner| {
-            match scanner.login_with_password(&email, &password) {
+            match scanner.login_with_password_with_consent(&email, &password, trusted_consent) {
                 Ok(_) => None,
                 Err(msg) => Some((StatusTone::Danger, msg)),
             }
@@ -750,7 +952,7 @@ impl StationApp {
             Ok(()) => {
                 self.auto_open_enabled = next;
                 self.clear_notice();
-                if let Some(ref tray) = self.tray
+                if let Some(ref tray) = *self.tray.borrow()
                     && let Some(ref item) = tray.item_auto_open
                 {
                     item.set_checked(next);
@@ -771,7 +973,7 @@ impl StationApp {
             Ok((enabled, _msg)) => {
                 self.startup_enabled = enabled;
                 self.clear_notice();
-                if let Some(ref tray) = self.tray
+                if let Some(ref tray) = *self.tray.borrow()
                     && let Some(ref item) = tray.item_startup
                 {
                     item.set_checked(enabled);
@@ -785,6 +987,8 @@ impl StationApp {
     }
 
     fn show_window(&mut self, ctx: &egui::Context, tab: Option<StationTab>) {
+        self.applied_initial_hide = true;
+        self.refresh_scanner_status();
         if let Some(t) = tab
             && self.account_logged_in
             && ((t == StationTab::Scanner && self.can_use_scanner)
@@ -796,7 +1000,6 @@ impl StationApp {
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.applied_border_color = false;
-        self.refresh_scanner_status();
     }
 
     fn shutdown_and_exit(&mut self, ctx: &egui::Context) {
@@ -804,7 +1007,7 @@ impl StationApp {
         self.camera_stop.store(true, Ordering::Release);
         self.camera_panel().shutdown();
         self.scanner.stop();
-        self.tray = None;
+        *self.tray.borrow_mut() = None;
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
@@ -837,73 +1040,78 @@ impl StationApp {
             }
         }
 
+        if self.wake_handle.take_needs_visible_sync() {
+            self.show_window(ctx, None);
+        }
+
         while let Ok(UiCommand::Show(tab)) = self.ui_cmd_rx.try_recv() {
             self.show_window(ctx, tab);
         }
 
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                ..
-            } = ev
-            {
+        while let Ok(ev) = self.tray_ev_rx.try_recv() {
+            if matches!(
+                ev,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
                 self.show_window(ctx, None);
             }
         }
 
         let mut clicked_menu_ids = Vec::new();
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+        while let Ok(ev) = self.menu_ev_rx.try_recv() {
             clicked_menu_ids.push(ev.id);
         }
-        for id in clicked_menu_ids {
-            let Some(ref tray) = self.tray else {
-                break;
-            };
-            if id == tray.id_open {
-                self.show_window(ctx, None);
-            } else if tray.id_tab_scanner.as_ref() == Some(&id)
-                && self.account_logged_in
-                && self.can_use_scanner
-            {
-                self.show_window(ctx, Some(StationTab::Scanner));
-            } else if tray.id_tab_camera.as_ref() == Some(&id)
-                && self.account_logged_in
-                && self.can_use_camera
-            {
-                self.show_window(ctx, Some(StationTab::Camera));
-            } else if tray.id_connect.as_ref() == Some(&id)
-                && self.account_logged_in
-                && !self.paired
-                && (self.can_use_scanner || self.can_use_camera)
-            {
-                self.run_action("connect");
-            } else if tray.id_auto_open.as_ref() == Some(&id) && self.account_logged_in {
-                self.toggle_auto_open();
-            } else if tray.id_account_connect.as_ref() == Some(&id) && !self.account_logged_in {
-                self.run_action("account_connect");
-            } else if tray.id_account_logout.as_ref() == Some(&id) && self.account_logged_in {
-                self.run_action("account_logout");
-            } else if tray.id_check_hn212.as_ref() == Some(&id)
-                && self.account_logged_in
-                && self.can_use_scanner
-            {
-                self.run_action("reader");
-            } else if tray.id_startup.as_ref() == Some(&id) {
-                self.toggle_startup();
-            } else if tray.id_disconnect.as_ref() == Some(&id)
-                && self.account_logged_in
-                && self.paired
-            {
-                self.run_action("disconnect");
-            } else if tray.id_check_update.as_ref() == Some(&id) && self.update_snapshot.enabled {
-                if self.update_snapshot.phase == UpdatePhase::ReadyToInstall {
-                    self.confirm_update = true;
+        let tray_ids = self.tray.borrow().as_ref().map(|t| t.ids.clone());
+        if let Some(ids) = tray_ids {
+            for id in clicked_menu_ids {
+                if id == ids.id_open {
                     self.show_window(ctx, None);
-                } else {
-                    self.run_check_updates();
+                } else if ids.id_tab_scanner.as_ref() == Some(&id) {
+                    self.show_window(ctx, Some(StationTab::Scanner));
+                } else if ids.id_tab_camera.as_ref() == Some(&id) {
+                    self.show_window(ctx, Some(StationTab::Camera));
+                } else if ids.id_connect.as_ref() == Some(&id)
+                    && self.account_logged_in
+                    && !self.paired
+                    && (self.can_use_scanner || self.can_use_camera)
+                {
+                    self.run_action("connect");
+                } else if ids.id_auto_open.as_ref() == Some(&id) && self.account_logged_in {
+                    self.toggle_auto_open();
+                } else if ids.id_account_connect.as_ref() == Some(&id) && !self.account_logged_in {
+                    self.run_action("account_connect");
+                } else if ids.id_account_logout.as_ref() == Some(&id) && self.account_logged_in {
+                    self.run_action("account_logout");
+                } else if ids.id_check_hn212.as_ref() == Some(&id)
+                    && self.account_logged_in
+                    && self.can_use_scanner
+                {
+                    self.run_action("reader");
+                } else if ids.id_startup.as_ref() == Some(&id) {
+                    self.toggle_startup();
+                } else if ids.id_disconnect.as_ref() == Some(&id)
+                    && self.account_logged_in
+                    && self.paired
+                {
+                    self.run_action("disconnect");
+                } else if ids.id_check_update.as_ref() == Some(&id) && self.update_snapshot.enabled
+                {
+                    if self.update_snapshot.phase == UpdatePhase::ReadyToInstall {
+                        self.confirm_update = true;
+                        self.show_window(ctx, None);
+                    } else {
+                        self.run_check_updates();
+                    }
+                } else if id == ids.id_exit {
+                    self.shutdown_and_exit(ctx);
+                    break;
                 }
-            } else if id == tray.id_exit {
-                self.shutdown_and_exit(ctx);
             }
         }
 
@@ -1287,6 +1495,20 @@ impl StationApp {
                             {
                                 submitted_via_enter = true;
                             }
+
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    !busy_login,
+                                    egui::Checkbox::new(
+                                        &mut self.login_trusted_pc,
+                                        rt_regular(
+                                            "Tin cậy máy này (vào thẳng VietSage không cần đăng nhập lại)",
+                                            13.0,
+                                            MUTED,
+                                        ),
+                                    ),
+                                );
+                            });
 
                             if !self.notice.is_empty()
                                 && notice_banner(ui, self.notice_tone, &self.notice, true)
@@ -2217,6 +2439,10 @@ impl StationApp {
 
 impl eframe::App for StationApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.wake_handle.has_hwnd() {
+            self.wake_handle.bind(ctx, self.local_dev);
+        }
+
         if self.is_silent_start && !self.applied_initial_hide {
             self.applied_initial_hide = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -2227,7 +2453,10 @@ impl eframe::App for StationApp {
         }
 
         // Hide to tray on X button instead of quitting (keeps CCCD scanner + cameras alive)
-        if ctx.input(|i| i.viewport().close_requested()) && !self.exiting && self.tray.is_some() {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.exiting
+            && self.tray.borrow().is_some()
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
@@ -2313,20 +2542,9 @@ fn paint_card_field_sized(
 
 struct TrayMenuBuild {
     menu: Menu,
-    id_open: MenuId,
-    id_tab_scanner: Option<MenuId>,
-    id_tab_camera: Option<MenuId>,
-    id_connect: Option<MenuId>,
-    id_auto_open: Option<MenuId>,
+    ids: TrayMenuIds,
     item_auto_open: Option<CheckMenuItem>,
-    id_account_connect: Option<MenuId>,
-    id_account_logout: Option<MenuId>,
-    id_check_hn212: Option<MenuId>,
-    id_startup: Option<MenuId>,
     item_startup: Option<CheckMenuItem>,
-    id_disconnect: Option<MenuId>,
-    id_check_update: Option<MenuId>,
-    id_exit: MenuId,
 }
 
 fn tray_tooltip(state: TrayMenuState) -> &'static str {
@@ -2444,20 +2662,22 @@ fn build_tray_menu(state: TrayMenuState) -> TrayMenuBuild {
 
     TrayMenuBuild {
         menu,
-        id_open,
-        id_tab_scanner,
-        id_tab_camera,
-        id_connect,
-        id_auto_open,
+        ids: TrayMenuIds {
+            id_open,
+            id_tab_scanner,
+            id_tab_camera,
+            id_connect,
+            id_auto_open,
+            id_account_connect,
+            id_account_logout,
+            id_check_hn212,
+            id_startup,
+            id_disconnect,
+            id_check_update,
+            id_exit,
+        },
         item_auto_open: item_auto_open_out,
-        id_account_connect,
-        id_account_logout,
-        id_check_hn212,
-        id_startup,
         item_startup: item_startup_out,
-        id_disconnect,
-        id_check_update,
-        id_exit,
     }
 }
 
@@ -2492,20 +2712,9 @@ fn create_tray(
     Ok(TrayHandles {
         tray,
         state,
-        id_open: built.id_open,
-        id_tab_scanner: built.id_tab_scanner,
-        id_tab_camera: built.id_tab_camera,
-        id_connect: built.id_connect,
-        id_auto_open: built.id_auto_open,
+        ids: built.ids,
         item_auto_open: built.item_auto_open,
-        id_account_connect: built.id_account_connect,
-        id_account_logout: built.id_account_logout,
-        id_check_hn212: built.id_check_hn212,
-        id_startup: built.id_startup,
         item_startup: built.item_startup,
-        id_disconnect: built.id_disconnect,
-        id_check_update: built.id_check_update,
-        id_exit: built.id_exit,
     })
 }
 
@@ -2586,6 +2795,67 @@ fn toggle_windows_startup() -> Result<(bool, String), String> {
         return Err("Không thể thay đổi cài đặt khởi động cùng Windows.".to_string());
     }
     Ok((true, "Đã bật tự khởi động cùng Windows.".to_string()))
+}
+
+#[cfg(windows)]
+fn find_own_window_hwnd(local_dev: bool) -> Option<isize> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, FindWindowW, GetWindowTextW,
+    };
+
+    let title = if local_dev {
+        "VietSage · Trạm lễ tân [LOCAL DEV]"
+    } else {
+        "VietSage · Trạm lễ tân"
+    };
+    let target_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+
+    struct SearchState {
+        target_len: usize,
+        target_ptr: *const u16,
+        found: isize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `SearchState` owned by `find_own_window_hwnd`.
+        let state = unsafe { &mut *(lparam as *mut SearchState) };
+        let mut buf = [0_u16; 256];
+        // SAFETY: `hwnd` is a valid window handle supplied by `EnumThreadWindows`.
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 && (len as usize) == state.target_len {
+            // SAFETY: `target_ptr` points to a slice of `target_len` UTF-16 code units.
+            let expected = unsafe { std::slice::from_raw_parts(state.target_ptr, state.target_len) };
+            if buf[..len as usize] == *expected {
+                state.found = hwnd as isize;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut state = SearchState {
+        target_len: target_title.len().saturating_sub(1),
+        target_ptr: target_title.as_ptr(),
+        found: 0,
+    };
+    // SAFETY: `enum_proc` and `state` stay valid for the synchronous `EnumThreadWindows` call.
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(enum_proc),
+            (&raw mut state) as LPARAM,
+        );
+    }
+    if state.found != 0 {
+        return Some(state.found);
+    }
+
+    // SAFETY: `target_title` is a valid null-terminated UTF-16 string slice.
+    let hwnd = unsafe { FindWindowW(ptr::null(), target_title.as_ptr()) };
+    (!hwnd.is_null()).then_some(hwnd as isize)
 }
 
 #[cfg(windows)]

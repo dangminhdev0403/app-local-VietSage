@@ -29,7 +29,10 @@ use url::Url;
 use crate::camera::inventory::CameraInventoryTracker;
 use crate::camera::live::{LiveAnswerSubmitter, LiveSessionManager};
 use crate::camera::outbox::CameraOutbox;
-use crate::camera::photos::{resolve_photos_root, PhotoContextStore, PhotoStore, PhotoWriter};
+use crate::camera::photo_vault::PhotoVaultManager;
+use crate::camera::photos::{
+    legacy_desktop_photos_root, resolve_photos_root, PhotoContextStore, PhotoStore, PhotoWriter,
+};
 use crate::scanner::account_client::{
     AccountClient, AccountCredentialStore, AccountInfo, AccountSettings, AccountSettingsStore,
 };
@@ -404,6 +407,7 @@ pub struct ScannerRuntime {
     pub camera_outbox: Arc<CameraOutbox>,
     pub camera_inventory: Arc<CameraInventoryTracker>,
     pub live_session_manager: Arc<LiveSessionManager>,
+    pub photo_vault: Arc<PhotoVaultManager>,
     pub photo_store: Option<Arc<PhotoStore>>,
     pub photo_context_store: Arc<PhotoContextStore>,
     pub photo_writer: Option<Arc<PhotoWriter>>,
@@ -507,11 +511,20 @@ impl ScannerRuntime {
                 .and_then(|u| settings.validate_stored_url(&u).ok())
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
         };
-        let account_client = Arc::new(AccountClient::new(
-            &account_base,
-            Arc::clone(&account_store),
-            Some(Arc::clone(&account_settings)),
-        ));
+        let account_client = Arc::new(if test_origin.is_some() {
+            AccountClient::new_with_local_dev(
+                &account_base,
+                Arc::clone(&account_store),
+                Some(Arc::clone(&account_settings)),
+                true,
+            )
+        } else {
+            AccountClient::new(
+                &account_base,
+                Arc::clone(&account_store),
+                Some(Arc::clone(&account_settings)),
+            )
+        });
 
         let pending_command: Arc<Mutex<Option<ActiveCommand>>> = Arc::new(Mutex::new(None));
         let agent: Arc<Mutex<Option<Arc<WorkstationAgent>>>> = Arc::new(Mutex::new(None));
@@ -583,12 +596,26 @@ impl ScannerRuntime {
         let updater = UpdateManager::new(updater_cfg);
         let camera_inventory = Arc::new(CameraInventoryTracker::new());
         let live_session_manager = Arc::new(LiveSessionManager::new(Some(Arc::clone(&camera_inventory))));
-        let photos_root = if test_origin.is_some() {
+        let default_photos_root = if test_origin.is_some() {
             runtime_dir.join("test-camera-images")
         } else {
             resolve_photos_root()
         };
-        let photo_store = match PhotoStore::new(&photos_root, runtime_dir.join("camera_photos.db")) {
+        let legacy_roots = if test_origin.is_some() {
+            Vec::new()
+        } else {
+            legacy_desktop_photos_root().into_iter().collect()
+        };
+        let photo_vault = Arc::new(PhotoVaultManager::new(
+            runtime_dir.join("photo_vault.json"),
+            default_photos_root,
+            &legacy_roots,
+            adapter.clone(),
+        ));
+        let photo_store = match PhotoStore::new_with_vault(
+            Arc::clone(&photo_vault),
+            runtime_dir.join("camera_photos.db"),
+        ) {
             Ok(store) => Some(Arc::new(store)),
             Err(error) => {
                 eprintln!("Không khởi tạo được kho ảnh camera: {error}");
@@ -596,10 +623,13 @@ impl ScannerRuntime {
             }
         };
         let photo_context_store = Arc::new(PhotoContextStore::new());
-        let photo_writer = photo_store.as_ref().map(|store| {
+        if let Some(ref store) = photo_store {
             let _ = store.cleanup_expired_photos(chrono::Utc::now());
-            Arc::new(PhotoWriter::new(Arc::clone(store)))
-        });
+        }
+        let photo_writer = Some(Arc::new(PhotoWriter::new_with_outbox(
+            photo_store.clone(),
+            Some(Arc::clone(&camera_outbox)),
+        )));
 
         Ok(Arc::new(Self {
             runtime_dir,
@@ -612,6 +642,7 @@ impl ScannerRuntime {
             camera_outbox,
             camera_inventory,
             live_session_manager,
+            photo_vault,
             photo_store,
             photo_context_store,
             photo_writer,
@@ -1109,10 +1140,19 @@ impl ScannerRuntime {
         email: &str,
         password: &str,
     ) -> Result<AccountInfo, String> {
+        self.login_with_password_with_consent(email, password, true)
+    }
+
+    pub fn login_with_password_with_consent(
+        self: &Arc<Self>,
+        email: &str,
+        password: &str,
+        trusted_consent: bool,
+    ) -> Result<AccountInfo, String> {
         *lock_unpoisoned(&self.account_flow_error) = None;
         let info = self
             .account_client
-            .login_with_password(email, password)
+            .login_with_password_with_consent(email, password, trusted_consent)
             .map_err(|e| e.message)?;
         let _ = self.settings.save_base_url(&self.account_client.base_url);
         *lock_unpoisoned(&self.workstation_flow_error) = None;
@@ -2407,10 +2447,15 @@ async fn post_account_login(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let res =
-        tokio::task::spawn_blocking(move || st.login_with_password(&email, &password))
-            .await
-            .unwrap_or_else(|_| Err("Lỗi xử lý đăng nhập nội bộ".to_string()));
+    let trusted_consent = payload
+        .get("trustedConsent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let res = tokio::task::spawn_blocking(move || {
+        st.login_with_password_with_consent(&email, &password, trusted_consent)
+    })
+    .await
+    .unwrap_or_else(|_| Err("Lỗi xử lý đăng nhập nội bộ".to_string()));
     match res {
         Ok(info) => json_response(
             &serde_json::to_value(info).unwrap_or(Value::Null),

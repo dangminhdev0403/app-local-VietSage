@@ -876,12 +876,15 @@ impl WorkstationAgent {
         match upload {
             Ok(resp_val) => {
                 tracker.record_success(payload.cameras, now);
+                let telegram_photo_enabled = resp_val
+                    .get("telegramPhotoEnabled")
+                    .and_then(Value::as_bool);
                 if let Some(contexts_val) = resp_val.get("photoContexts") {
                     if let Ok(contexts) = serde_json::from_value::<Vec<crate::camera::photos::PhotoContext>>(contexts_val.clone()) {
                         let enrollment = self.active_camera_enrollment().unwrap_or_default();
                         if let (Some(hid), Some(wid)) = (&enrollment.hotel_id, &enrollment.workstation_id) {
                             if let Some(ref store) = self.photo_context_store {
-                                store.update(hid, wid, contexts);
+                                store.update_with_telegram(hid, wid, contexts, telegram_photo_enabled);
                             }
                         }
                     }
@@ -1004,6 +1007,83 @@ impl WorkstationAgent {
         }
     }
 
+    fn upload_camera_photo(
+        &self,
+        token: &str,
+        photo: &crate::camera::outbox::PendingCameraPhoto,
+        timeout_secs: f64,
+    ) -> Result<Value, ApiError> {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&photo.jpeg_bytes);
+        let mut body = json!({
+            "eventId": photo.event_id,
+            "cameraId": photo.camera_id,
+            "occurredAt": crate::camera::outbox::utc_timestamp(photo.occurred_at),
+            "photoBase64": encoded,
+        });
+        if let Some(ref dir) = photo.direction
+            && let Some(map) = body.as_object_mut()
+        {
+            map.insert("direction".to_string(), Value::String(dir.clone()));
+        }
+        request_json(
+            &format!("{}/api/camera-events/photo", self.base_url),
+            "POST",
+            Some(token),
+            Some(&body),
+            timeout_secs,
+        )
+    }
+
+    pub fn drain_camera_photos(
+        &self,
+        now: Option<DateTime<Utc>>,
+        batch_size: i64,
+    ) -> Result<usize, ApiError> {
+        let Some(ref outbox) = self.camera_outbox else {
+            return Ok(0);
+        };
+        let Some(enrollment) = self.active_camera_enrollment() else {
+            return Ok(0);
+        };
+        let (Some(hotel_id), Some(token)) = (enrollment.hotel_id, enrollment.token) else {
+            return Ok(0);
+        };
+        let current = now.unwrap_or_else(Utc::now);
+        let pending = outbox
+            .due_photos_for_hotel(&hotel_id, current, batch_size)
+            .map_err(ApiError::value)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        let mut sent = 0_usize;
+        for item in &pending {
+            if !self.is_current_camera_token(&token) {
+                return Ok(sent);
+            }
+            match self.upload_camera_photo(&token, item, 15.0) {
+                Ok(_) => {
+                    let _ = outbox.acknowledge_photo(&item.event_id);
+                    sent += 1;
+                }
+                Err(err) => {
+                    if !self.is_current_camera_token(&token) {
+                        return Ok(sent);
+                    }
+                    if matches!(err.status, Some(400 | 403 | 404 | 413)) {
+                        let _ = outbox.acknowledge_photo(&item.event_id);
+                        continue;
+                    }
+                    let retry_at = now.unwrap_or_else(Utc::now);
+                    let _ = outbox.retry_photo(&item.event_id, retry_at);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(sent)
+    }
+
     pub fn run(&self) {
         while !self.stop_flag.load(Ordering::Relaxed) {
             if self.credential_store.is_pending_revocation() {
@@ -1037,6 +1117,7 @@ impl WorkstationAgent {
                     self.handle_drain_result(self.drain_events());
                     if self.camera_enabled.load(Ordering::Relaxed) {
                         self.handle_camera_result(self.drain_camera_events(None, 50));
+                        self.handle_camera_result(self.drain_camera_photos(None, 10));
                     }
                 }
             } else if let Some(ref tracker) = self.inventory_tracker {

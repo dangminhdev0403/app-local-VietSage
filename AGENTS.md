@@ -43,6 +43,7 @@ When the user asks to **build the app for testing on another machine** ("build a
 
 ### C. Publishing to GitHub Releases
 - Only run `.\scripts\release-prod.ps1 ... -Publish` (or `-UploadViaGh`) when the user explicitly requests pushing a release tag or publishing an auto-update.
+- **Prompt to Publish After Improvements & Git Sync:** Whenever the agent finishes code improvements/fixes involving git `commit`/`push` or a Production build, it MUST proactively ask the user whether to bump the version and publish a new GitHub Release tag (`.\scripts\release-prod.ps1 -Bump patch -Notes "..." -Publish`) so other stations receive the latest update automatically via the built-in auto-updater. Never run `-Publish` without user confirmation.
 
 ## 4. Key Source Locations
 

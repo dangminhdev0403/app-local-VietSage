@@ -1,0 +1,102 @@
+name: Release Production Update
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart("v", "V")
+          $toml = Get-Content -Path Cargo.toml -Raw -Encoding UTF8
+          if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read version from Cargo.toml"
+          }
+          $pkgVer = $Matches[1]
+          if ($tagVer -ne $pkgVer) {
+            throw "Tag version ($tagVer) does not match Cargo.toml version ($pkgVer)"
+          }
+
+      - name: Run integration tests
+        run: cargo test --locked
+
+      - name: Build production release binary
+        run: cargo build --release --locked
+
+      - name: Package update manifest and release assets
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart("v", "V")
+          $stage = "release-assets"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $specs = @(
+            @{ RelPath = "vietsage-station.exe"; Src = "target/release/vietsage-station.exe"; Name = "vietsage-station.exe" },
+            @{ RelPath = "models/yolo26n.onnx"; Src = "models/yolo26n.onnx"; Name = "yolo26n.onnx" },
+            @{ RelPath = "assets/bus-simulated.mp4"; Src = "assets/bus-simulated.mp4"; Name = "bus-simulated.mp4" },
+            @{ RelPath = "assets/bus.jpg"; Src = "assets/bus.jpg"; Name = "bus.jpg" },
+            @{ RelPath = "assets/vietsage-logo.png"; Src = "assets/vietsage-logo.png"; Name = "vietsage-logo.png" }
+          )
+
+          $repo = "${{ github.repository }}"
+          $files = New-Object System.Collections.Generic.List[object]
+          foreach ($s in $specs) {
+            $dst = Join-Path $stage $s.Name
+            Copy-Item -Path $s.Src -Destination $dst -Force
+            $hash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item $dst).Length
+            $files.Add([ordered]@{
+              path   = $s.RelPath
+              url    = "https://github.com/$repo/releases/download/$tag/$($s.Name)"
+              sha256 = $hash
+              size   = $size
+            })
+          }
+
+          $notes = & git tag -l --format='%(contents)' $tag | Out-String
+          $manifest = [ordered]@{
+            version             = $ver
+            publishedAt         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes               = $(if ($notes.Trim()) { $notes.Trim() } else { $null })
+            mandatory           = $false
+            minSupportedVersion = "1.0.0"
+            files               = $files
+          }
+          $json = $manifest | ConvertTo-Json -Depth 5
+          [System.IO.File]::WriteAllText((Join-Path $stage "latest.json"), $json, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $files = Get-ChildItem -Path "release-assets" -File | ForEach-Object { $_.FullName }
+          $exists = $false
+          & gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          if ($exists) {
+            Write-Host "Release $tag already exists; keeping existing assets."
+          } else {
+            $tagNotes = (& git tag -l --format='%(contents)' $tag | Out-String).Trim()
+            if ($tagNotes) {
+              & gh release create $tag @files --title "VietSage Trạm lễ tân $tag" --notes $tagNotes
+            } else {
+              & gh release create $tag @files --title "VietSage Trạm lễ tân $tag" --generate-notes
+            }
+          }

@@ -188,6 +188,11 @@ fn test_pkce_s256_and_ephemeral_callback_server() {
         let _ = s.read_to_string(&mut resp);
         assert!(resp.starts_with("HTTP/1.1 200"));
         assert!(resp.contains("Cache-Control: no-store"));
+        assert!(resp.contains("Referrer-Policy: no-referrer"));
+        assert!(resp.contains(r#"href="https://vietsage.com/api/auth/post-login""#));
+        assert!(resp.contains(r#"content="3;url=https://vietsage.com/api/auth/post-login""#));
+        assert!(resp.contains("Về trang làm việc"));
+        assert!(resp.contains("window.location.replace(targetUrl)"));
     }
 
     let cb = flow.server.wait_for_callback(Duration::from_secs(2)).unwrap();
@@ -867,4 +872,1041 @@ fn test_tracker_and_counters_and_clothing_signatures() {
     // After 60s empty, resets peak for next wave
     phone.update(70.0, vec![]);
     assert_eq!(phone.peak, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Auth-Gate, Equal Tenant/Frontdesk Binding & Dynamic Feature Entitlements
+// ---------------------------------------------------------------------------
+
+fn test_must<T, E: std::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
+    match res {
+        Ok(v) => v,
+        Err(e) => panic!("{ctx}: {e:?}"),
+    }
+}
+
+fn spawn_mock_vietsage_server<F>(handler: F) -> (String, Arc<AtomicUsize>)
+where
+    F: Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+{
+    let listener = test_must(std::net::TcpListener::bind("127.0.0.1:0"), "bind mock server");
+    let port = test_must(listener.local_addr(), "mock local addr").port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_len: usize = 0;
+
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let head_str = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head_str.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let Some(end) = header_end else {
+                continue;
+            };
+            let head_str = String::from_utf8_lossy(&buf[..end]);
+            let first_line = head_str.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+            let body_end = (end + content_len).min(buf.len());
+            let body = String::from_utf8_lossy(&buf[end..body_end]).to_string();
+
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let (status, json_body) = handler(method, path, &body);
+            let reason = match status {
+                200 => "OK",
+                201 => "Created",
+                401 => "Unauthorized",
+                403 => "Forbidden",
+                409 => "Conflict",
+                _ => "Bad Request",
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json_body.len(),
+                json_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (format!("http://127.0.0.1:{port}"), hits)
+}
+
+#[tokio::test]
+async fn test_auth_gate_blocks_unauthenticated_workstation_and_endpoints() {
+    let dir = test_must(TempDir::new(), "tempdir");
+    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+
+    // Simulate stale pre-upgrade anonymous workstation.dpapi (no accountUserId)
+    let ws_store = WorkstationCredentialStore::new(dir.path().join("workstation.dpapi"), Some(Arc::clone(&adapter)));
+    test_must(
+        ws_store.save_token(
+            "legacy-anon-tok",
+            Some("hotel-1".to_string()),
+            Some("ws-1".to_string()),
+            Some("http://127.0.0.1:3000".to_string()),
+        ),
+        "save legacy anon workstation",
+    );
+
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(adapter),
+            "http://127.0.0.1:3000",
+        ),
+        "scanner runtime",
+    );
+    assert_eq!(rt.effective_features(), (false, false));
+    assert!(!rt.headless_engine.is_enabled());
+
+    let state_json = rt.workstation_settings_json();
+    assert_eq!(state_json.get("paired"), Some(&Value::Bool(false)));
+    assert_eq!(state_json.get("accountLoggedIn"), Some(&Value::Bool(false)));
+    assert_eq!(state_json.get("canUseScanner"), Some(&Value::Bool(false)));
+    assert_eq!(state_json.get("canUseCamera"), Some(&Value::Bool(false)));
+    assert_eq!(state_json.get("headlessActive"), Some(&Value::Bool(false)));
+
+    let app = rt.router();
+    for (method, path, payload) in [
+        ("POST", "/api/workstation/connect-flow", ""),
+        ("POST", "/api/workstation/pair", r#"{"baseUrl":"http://127.0.0.1:3000","code":"123456"}"#),
+        ("POST", "/api/workstation/bind", r#"{"hotelId":"hotel-1"}"#),
+        ("GET", "/api/account/context", ""),
+    ] {
+        let req = test_must(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.1:8765")
+                .header("origin", "http://127.0.0.1:8765")
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string())),
+            "build loopback request",
+        );
+        let resp = test_must(app.clone().oneshot(req).await, "oneshot");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} must reject unauthenticated desktop with 401"
+        );
+    }
+}
+
+#[test]
+fn test_direct_account_login_bind_conflict_replace_and_entitlements() {
+    let dir = test_must(TempDir::new(), "tempdir");
+    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+
+    let (base_url, _hits) = spawn_mock_vietsage_server(|method, path, body| {
+        match (method, path) {
+            ("POST", "/api/auth/scanner/account/login") => (
+                200,
+                json!({
+                    "accessToken": "acc-frontdesk-1",
+                    "refreshToken": "ref-frontdesk-1",
+                    "accessTokenExpiresAt": 4_102_444_800_000.0,
+                    "email": "letan@hotel.vn",
+                    "userId": "user-fd-1",
+                    "sessionId": "sess-fd-1",
+                    "fullName": "Lễ tân ca sáng",
+                    "roleCode": "HOTEL_FRONTDESK",
+                    "roleName": "Lễ tân",
+                    "trustedWebHandoff": false,
+                    "hotels": [
+                        {
+                            "id": "hotel-cam-only",
+                            "name": "Khách sạn Camera",
+                            "enabledFeatures": ["frontdesk.camera_integration"],
+                            "canUseScanner": false,
+                            "canUseCamera": true,
+                            "bound": false,
+                            "online": false,
+                            "boundByCurrentSession": false
+                        },
+                        {
+                            "id": "hotel-both",
+                            "name": "Khách sạn Đầy Đủ",
+                            "enabledFeatures": [
+                                "frontdesk.hn2n_cccd_scanner",
+                                "frontdesk.camera_integration"
+                            ],
+                            "canUseScanner": true,
+                            "canUseCamera": true,
+                            "bound": false,
+                            "online": false,
+                            "boundByCurrentSession": false
+                        }
+                    ]
+                })
+                .to_string(),
+            ),
+            ("POST", "/api/auth/scanner/account/workstation/bind") => {
+                let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let replace = parsed.get("replaceExisting") == Some(&Value::Bool(true));
+                if !replace {
+                    (
+                        409,
+                        json!({
+                            "error": "WORKSTATION_ALREADY_CONNECTED",
+                            "message": "Khách sạn đã có trạm hoạt động.",
+                            "boundByEmail": "tenant@vietsage.vn",
+                            "boundByRoleName": "Chủ sở hữu"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        201,
+                        json!({
+                            "token": "ws-token-fd-1",
+                            "hotelId": "hotel-both",
+                            "hotelName": "Khách sạn Đầy Đủ",
+                            "workstationId": "ws-fd-1",
+                            "enabledFeatures": [
+                                "frontdesk.hn2n_cccd_scanner",
+                                "frontdesk.camera_integration"
+                            ]
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            ("GET", "/api/biometric-workstations/commands") => (
+                200,
+                json!({
+                    "command": null,
+                    "enabledFeatures": [
+                        "frontdesk.hn2n_cccd_scanner",
+                        "frontdesk.camera_integration"
+                    ]
+                })
+                .to_string(),
+            ),
+            _ => (404, json!({ "error": "Not found" }).to_string()),
+        }
+    });
+
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(Arc::clone(&adapter)),
+            &base_url,
+        ),
+        "runtime",
+    );
+
+    // Frontdesk logs in directly in-app
+    let info = test_must(
+        rt.login_with_password("letan@hotel.vn", "Secret123!"),
+        "login_with_password",
+    );
+    assert!(info.is_logged_in);
+    assert_eq!(info.role_code.as_deref(), Some("HOTEL_FRONTDESK"));
+    assert!(!info.trusted_web_handoff);
+
+    // First hotel only enables Camera -> scanner engine stays disabled
+    assert_eq!(rt.effective_features(), (false, true));
+    assert!(!rt.headless_engine.is_enabled());
+
+    // Switch to hotel with both features
+    let updated = test_must(rt.select_hotel("hotel-both"), "select hotel-both");
+    assert_eq!(updated.selected_hotel_id.as_deref(), Some("hotel-both"));
+    assert_eq!(rt.effective_features(), (true, true));
+    assert!(rt.headless_engine.is_enabled());
+
+    // Initial bind hits 409 Conflict with Tenant owner details
+    let conflict = rt.bind_workstation_with_account(Some("hotel-both"), false);
+    assert!(matches!(conflict, Err((StatusCode::CONFLICT, _))));
+    let status_before = rt.workstation_settings_json();
+    assert_eq!(
+        status_before
+            .pointer("/workstationConflict/boundByEmail")
+            .and_then(Value::as_str),
+        Some("tenant@vietsage.vn")
+    );
+
+    // Frontdesk confirms replacement -> binds cleanly and stores account ownership
+    let bound = test_must(
+        rt.bind_workstation_with_account(Some("hotel-both"), true),
+        "bind replace existing",
+    );
+    assert_eq!(bound.get("paired"), Some(&Value::Bool(true)));
+    let status_after = rt.workstation_settings_json();
+    assert_eq!(status_after.get("paired"), Some(&Value::Bool(true)));
+    assert_eq!(
+        status_after.get("hotelName").and_then(Value::as_str),
+        Some("Khách sạn Đầy Đủ")
+    );
+    assert_eq!(status_after.get("canUseScanner"), Some(&Value::Bool(true)));
+    assert_eq!(status_after.get("canUseCamera"), Some(&Value::Bool(true)));
+
+    let ws_store = WorkstationCredentialStore::new(dir.path().join("workstation.dpapi"), Some(adapter));
+    let enrolled = ws_store.load_enrollment();
+    assert_eq!(
+        enrolled.as_ref().and_then(|e| e.account_user_id.as_deref()),
+        Some("user-fd-1")
+    );
+    assert_eq!(
+        enrolled.as_ref().and_then(|e| e.auth_session_id.as_deref()),
+        Some("sess-fd-1")
+    );
+    rt.stop();
+}
+
+#[test]
+fn test_dynamic_feature_revocation_and_outbox_isolation() {
+    let dir = test_must(TempDir::new(), "tempdir");
+    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+
+    let (base_url, _) = spawn_mock_vietsage_server(|method, path, _| match (method, path) {
+        ("POST", "/api/auth/scanner/account/login") => (
+            200,
+            json!({
+                "accessToken": "acc-tenant-1",
+                "refreshToken": "ref-tenant-1",
+                "accessTokenExpiresAt": 4_102_444_800_000.0,
+                "email": "tenant@vietsage.vn",
+                "userId": "user-tenant-1",
+                "sessionId": "sess-tenant-1",
+                "roleCode": "TENANT_OWNER",
+                "roleName": "Chủ sở hữu",
+                "trustedWebHandoff": false,
+                "hotels": [{
+                    "id": "hotel-a",
+                    "name": "Hotel A",
+                    "enabledFeatures": [
+                        "frontdesk.hn2n_cccd_scanner",
+                        "frontdesk.camera_integration"
+                    ],
+                    "canUseScanner": true,
+                    "canUseCamera": true,
+                    "bound": false,
+                    "online": false,
+                    "boundByCurrentSession": false
+                }]
+            })
+            .to_string(),
+        ),
+        ("DELETE", "/api/auth/scanner/account") => (200, json!({ "success": true }).to_string()),
+        _ => (404, json!({}).to_string()),
+    });
+
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(adapter),
+            &base_url,
+        ),
+        "runtime",
+    );
+    test_must(
+        rt.login_with_password("tenant@vietsage.vn", "Secret123!"),
+        "login",
+    );
+    assert_eq!(rt.effective_features(), (true, true));
+    assert!(rt.headless_engine.is_enabled());
+
+    // Enqueue one pending camera event for hotel-a and one stale event for hotel-other
+    test_must(
+        rt.camera_outbox
+            .enqueue_for_hotel("hotel-a", "cam-1", 1, Utc::now(), None, None),
+        "enqueue hotel-a",
+    );
+    test_must(
+        rt.camera_outbox
+            .enqueue_for_hotel("hotel-other", "cam-2", 1, Utc::now(), None, None),
+        "enqueue hotel-other",
+    );
+    assert_eq!(test_must(rt.camera_outbox.pending_count(), "count pending"), 2);
+
+    rt.sync_runtime_with_entitlements();
+    assert_eq!(
+        test_must(rt.camera_outbox.pending_count(), "count after other-hotel purge"),
+        1
+    );
+
+    // Super Admin revokes Camera integration while logged in
+    rt.account_client
+        .update_hotel_features("hotel-a", &["frontdesk.hn2n_cccd_scanner".to_string()]);
+    rt.sync_runtime_with_entitlements();
+
+    assert_eq!(rt.effective_features(), (true, false));
+    assert!(rt.headless_engine.is_enabled());
+    assert_eq!(
+        test_must(rt.camera_outbox.pending_count(), "count after camera disabled"),
+        0
+    );
+
+    // Super Admin revokes Scanner as well -> both disabled
+    rt.account_client.update_hotel_features("hotel-a", &[]);
+    rt.sync_runtime_with_entitlements();
+    assert_eq!(rt.effective_features(), (false, false));
+    assert!(!rt.headless_engine.is_enabled());
+    rt.stop();
+}
+
+#[test]
+fn test_logout_cascade_clears_credentials_queues_and_relocks_gate() {
+    let dir = test_must(TempDir::new(), "tempdir");
+    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+
+    let (base_url, _) = spawn_mock_vietsage_server(|method, path, _| match (method, path) {
+        ("POST", "/api/auth/scanner/account/login") => (
+            200,
+            json!({
+                "accessToken": "acc-1",
+                "refreshToken": "ref-1",
+                "accessTokenExpiresAt": 4_102_444_800_000.0,
+                "email": "tenant@vietsage.vn",
+                "userId": "user-1",
+                "sessionId": "sess-1",
+                "roleCode": "TENANT_OWNER",
+                "roleName": "Chủ sở hữu",
+                "trustedWebHandoff": false,
+                "hotels": [{
+                    "id": "hotel-1",
+                    "name": "Hotel One",
+                    "enabledFeatures": [
+                        "frontdesk.hn2n_cccd_scanner",
+                        "frontdesk.camera_integration"
+                    ],
+                    "canUseScanner": true,
+                    "canUseCamera": true,
+                    "bound": false,
+                    "online": false,
+                    "boundByCurrentSession": false
+                }]
+            })
+            .to_string(),
+        ),
+        ("POST", "/api/auth/scanner/account/workstation/bind") => (
+            201,
+            json!({
+                "token": "ws-tok-1",
+                "hotelId": "hotel-1",
+                "hotelName": "Hotel One",
+                "workstationId": "ws-1",
+                "enabledFeatures": [
+                    "frontdesk.hn2n_cccd_scanner",
+                    "frontdesk.camera_integration"
+                ]
+            })
+            .to_string(),
+        ),
+        ("DELETE", "/api/auth/scanner/account") => (200, json!({ "success": true }).to_string()),
+        ("GET", "/api/biometric-workstations/commands") => (200, json!({ "command": null }).to_string()),
+        _ => (404, json!({}).to_string()),
+    });
+
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(adapter),
+            &base_url,
+        ),
+        "runtime",
+    );
+    test_must(
+        rt.login_with_password("tenant@vietsage.vn", "Secret123!"),
+        "login",
+    );
+    // Auto-bind fires during login — verify it bound automatically
+    assert_eq!(rt.workstation_settings_json().get("paired"), Some(&Value::Bool(true)));
+
+    test_must(
+        rt.camera_outbox
+            .enqueue_for_hotel("hotel-1", "cam-1", 1, Utc::now(), None, None),
+        "enqueue",
+    );
+    assert!(rt.logout_account_and_disconnect());
+
+    assert!(!rt.account_client.is_logged_in());
+    assert!(!dir.path().join("account.dpapi").exists());
+    assert!(!dir.path().join("workstation.dpapi").exists());
+    assert_eq!(rt.effective_features(), (false, false));
+    assert!(!rt.headless_engine.is_enabled());
+    assert_eq!(test_must(rt.camera_outbox.pending_count(), "pending after logout"), 0);
+    assert_eq!(
+        rt.workstation_settings_json().get("paired"),
+        Some(&Value::Bool(false))
+    );
+    rt.stop();
+}
+
+#[test]
+fn test_pending_logout_recovers_and_never_blocks_login() {
+    use vietsage_station::scanner::account_client::AccountCredentials;
+
+    let dir = test_must(TempDir::new(), "tempdir");
+    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_srv = Arc::clone(&delete_calls);
+
+    let (base_url, _) = spawn_mock_vietsage_server(move |method, path, _| match (method, path) {
+        ("DELETE", "/api/auth/scanner/account") => {
+            let n = delete_calls_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // First delete simulates outage (500), second simulates already-gone session (403)
+                (500, json!({ "message": "Internal Server Error" }).to_string())
+            } else {
+                (403, json!({ "error": "FORBIDDEN", "message": "Forbidden" }).to_string())
+            }
+        }
+        ("POST", "/api/auth/scanner/account/login") => (
+            200,
+            json!({
+                "accessToken": "acc-fresh-1",
+                "refreshToken": "ref-fresh-1",
+                "accessTokenExpiresAt": 4_102_444_800_000.0,
+                "email": "tenant@vietsage.vn",
+                "userId": "user-1",
+                "sessionId": "sess-fresh-1",
+                "roleCode": "TENANT_OWNER",
+                "roleName": "Chủ sở hữu",
+                "trustedWebHandoff": false,
+                "hotels": []
+            })
+            .to_string(),
+        ),
+        _ => (404, json!({}).to_string()),
+    });
+
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(Arc::clone(&adapter)),
+            &base_url,
+        ),
+        "runtime",
+    );
+
+    // Seed stuck pending_logout credentials like pre-migration failure
+    test_must(
+        rt.account_store.save(&AccountCredentials {
+            base_url: Some(base_url.clone()),
+            access_token: Some("stale-tok".to_string()),
+            refresh_token: Some("stale-ref".to_string()),
+            access_token_expires_at: Some(4_102_444_800_000.0),
+            email: Some("old@vietsage.vn".to_string()),
+            disabled: true,
+            pending_logout: true,
+            ..Default::default()
+        }),
+        "seed pending_logout",
+    );
+    assert!(!rt.account_client.is_logged_in());
+
+    // Even when prior DELETE fails with 500, user is NEVER blocked from fresh login
+    let info = test_must(
+        rt.login_with_password("tenant@vietsage.vn", "Secret123!"),
+        "login despite stale pending_logout",
+    );
+    assert!(info.is_logged_in);
+    assert_eq!(info.email.as_deref(), Some("tenant@vietsage.vn"));
+    assert!(delete_calls.load(Ordering::SeqCst) >= 1);
+
+    // Next logout receiving 403/404 clears local session instead of re-entering pending_logout loop
+    assert!(rt.logout_account_and_disconnect());
+    assert!(!dir.path().join("account.dpapi").exists());
+    rt.stop();
+}
+
+#[test]
+fn test_error_normalization_for_http_and_internal_errors() {
+    use vietsage_station::scanner::workstation_client::format_http_error;
+
+    assert_eq!(
+        format_http_error(401, Some(&json!({ "message": "Email hoặc mật khẩu không đúng" }))),
+        "Email hoặc mật khẩu không đúng"
+    );
+    assert_eq!(
+        format_http_error(
+            500,
+            Some(&json!({ "message": "column BiometricWorkstation.authSessionId does not exist" }))
+        ),
+        "Máy chủ VietSage đang gặp sự cố tạm thời (mã 500). Vui lòng thử lại sau."
+    );
+    assert_eq!(
+        format_http_error(401, Some(&json!({ "message": "Unauthorized" }))),
+        "Thông tin xác thực không đúng hoặc phiên làm việc đã hết hạn."
+    );
+    assert_eq!(
+        format_http_error(400, Some(&json!({ "message": ["Email không hợp lệ", "Mật khẩu quá ngắn"] }))),
+        "Email không hợp lệ; Mật khẩu quá ngắn"
+    );
+    assert_eq!(
+        format_http_error(503, Some(&json!({ "error": "SCANNER_AUTH_UNAVAILABLE" }))),
+        "Dịch vụ xác thực VietSage tạm thời bận. Vui lòng thử lại sau ít giây."
+    );
+}
+
+#[test]
+fn test_pkce_cancel_returns_clean_html_and_wakes_immediately() {
+    use vietsage_station::scanner::pkce_flow::build_account_connect_flow;
+
+    let flow = test_must(
+        build_account_connect_flow("https://vietsage.com"),
+        "build account connect flow",
+    );
+    let mut s = test_must(
+        TcpStream::connect(("127.0.0.1", flow.port)),
+        "connect callback socket",
+    );
+    let req = format!(
+        "GET /vietsage-scanner/account?error=access_denied&state={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        flow.state, flow.port
+    );
+    test_must(s.write_all(req.as_bytes()), "write cancel callback");
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp.contains("text/html; charset=utf-8"));
+    assert!(resp.contains("Đã hủy xác nhận"));
+    assert!(!resp.contains("access_denied"));
+
+    let started = std::time::Instant::now();
+    let res = flow.server.wait_for_callback(Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        res.err().as_deref(),
+        Some("Bạn đã hủy xác nhận trên trình duyệt.")
+    );
+}
+
+fn spawn_mock_update_server<F>(handler: F) -> String
+where
+    F: Fn(&str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+{
+    let listener = test_must(std::net::TcpListener::bind("127.0.0.1:0"), "bind mock update server");
+    let port = test_must(listener.local_addr(), "mock update addr").port();
+    std::thread::spawn(move || {
+        for stream_res in listener.incoming() {
+            let Ok(mut stream) = stream_res else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, content_type, body) = handler(path);
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                _ => "Bad Request",
+            };
+            let header = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+#[test]
+fn test_updater_semver_paths_and_url_security_guards() {
+    use vietsage_station::updater::{
+        is_newer_version, is_updater_enabled_in_runtime, validate_relative_install_path,
+        validate_update_url,
+    };
+
+    // Debug / test builds MUST disable prod auto-updater at runtime
+    assert!(!is_updater_enabled_in_runtime());
+
+    assert!(test_must(is_newer_version("1.0.0", "1.0.1"), "patch bump"));
+    assert!(test_must(is_newer_version("1.0.0", "v1.1.0"), "minor bump"));
+    assert!(test_must(is_newer_version("1.0.1-rc.1", "1.0.1"), "stable > rc"));
+    assert!(!test_must(is_newer_version("1.0.1", "1.0.0"), "downgrade false"));
+    assert!(!test_must(is_newer_version("1.0.1", "1.0.1"), "same version false"));
+    assert!(is_newer_version("1.0", "1.0.1").is_err());
+
+    // Relative path & protected user config checks
+    assert!(validate_relative_install_path("../evil.exe").is_err());
+    assert!(validate_relative_install_path("C:\\evil.exe").is_err());
+    assert!(validate_relative_install_path("/vietsage-station.exe").is_err());
+    assert!(validate_relative_install_path("camera_settings.json").is_err());
+    assert!(validate_relative_install_path("account.dpapi").is_err());
+    assert!(validate_relative_install_path("camera_outbox.db").is_err());
+
+    let (norm_yaml, _, skip_yaml) =
+        test_must(validate_relative_install_path("go2rtc/go2rtc.yaml"), "go2rtc yaml");
+    assert_eq!(norm_yaml, "go2rtc/go2rtc.yaml");
+    assert!(skip_yaml);
+
+    let (norm_exe, _, skip_exe) =
+        test_must(validate_relative_install_path("vietsage-station.exe"), "exe");
+    assert_eq!(norm_exe, "vietsage-station.exe");
+    assert!(!skip_exe);
+
+    // URL scheme & host allowlist checks
+    let allowed = vec![
+        "github.com".to_string(),
+        "objects.githubusercontent.com".to_string(),
+    ];
+    assert!(validate_update_url(
+        "https://github.com/dangminhdev0403/app-local-VietSage/releases/latest/download/latest.json",
+        &allowed,
+        false
+    )
+    .is_ok());
+    assert!(validate_update_url(
+        "https://objects.githubusercontent.com/github-production-release-asset/123",
+        &allowed,
+        false
+    )
+    .is_ok());
+    assert!(validate_update_url(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/123",
+        &allowed,
+        false
+    )
+    .is_ok());
+    assert!(validate_update_url("http://github.com/file", &allowed, false).is_err());
+    assert!(validate_update_url("https://evil.example.com/file", &allowed, false).is_err());
+}
+
+#[test]
+fn test_updater_delta_stage_apply_and_preserve_user_configs() {
+    use vietsage_station::updater::{
+        apply_update_plan, UpdateManager, UpdatePhase, UpdatePlan, UpdaterConfig,
+    };
+
+    let tmp = test_must(TempDir::new(), "updater tempdir");
+    let install_dir = tmp.path().join("install");
+    let runtime_dir = tmp.path().join("runtime");
+    test_must(fs::create_dir_all(install_dir.join("assets")), "create assets");
+    test_must(fs::create_dir_all(install_dir.join("go2rtc")), "create go2rtc");
+
+    let old_exe = b"OLD_EXE_BYTES_V100";
+    let new_exe = b"NEW_EXE_BYTES_V101";
+    let new_model = b"NEW_YOLO_MODEL_V101";
+    let unchanged_asset = b"UNCHANGED_LOGO_BYTES";
+    let user_cam_cfg = b"{\"cameras\":[{\"name\":\"Lobby\"}]}";
+    let user_go2rtc_cfg = b"streams:\n  lobby: rtsp://user:pass@10.0.0.5/1\n";
+
+    let exe_path = install_dir.join("vietsage-station.exe");
+    test_must(fs::write(&exe_path, old_exe), "write old exe");
+    test_must(
+        fs::write(install_dir.join("assets/vietsage-logo.png"), unchanged_asset),
+        "write unchanged asset",
+    );
+    test_must(
+        fs::write(install_dir.join("camera_settings.json"), user_cam_cfg),
+        "write camera_settings",
+    );
+    test_must(
+        fs::write(install_dir.join("go2rtc/go2rtc.yaml"), user_go2rtc_cfg),
+        "write user go2rtc yaml",
+    );
+
+    let sha_new_exe = hex::encode(Sha256::digest(new_exe));
+    let sha_new_model = hex::encode(Sha256::digest(new_model));
+    let sha_unchanged = hex::encode(Sha256::digest(unchanged_asset));
+    let sha_yaml = hex::encode(Sha256::digest(b"default_template"));
+
+    let unchanged_hits = Arc::new(AtomicUsize::new(0));
+    let yaml_hits = Arc::new(AtomicUsize::new(0));
+    let unchanged_hits_srv = Arc::clone(&unchanged_hits);
+    let yaml_hits_srv = Arc::clone(&yaml_hits);
+
+    let base_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_url_srv = Arc::clone(&base_url_slot);
+    let base_url = spawn_mock_update_server(move |path| match path {
+        "/latest.json" => {
+            let base = base_url_srv.lock().unwrap().clone();
+            let manifest = json!({
+                "version": "1.0.1",
+                "notes": "Cải thiện độ ổn định",
+                "mandatory": false,
+                "minSupportedVersion": "1.0.0",
+                "files": [
+                    {
+                        "path": "vietsage-station.exe",
+                        "url": format!("{base}/vietsage-station.exe"),
+                        "sha256": sha_new_exe,
+                        "size": new_exe.len()
+                    },
+                    {
+                        "path": "models/yolo26n.onnx",
+                        "url": format!("{base}/yolo26n.onnx"),
+                        "sha256": sha_new_model,
+                        "size": new_model.len()
+                    },
+                    {
+                        "path": "assets/vietsage-logo.png",
+                        "url": format!("{base}/vietsage-logo.png"),
+                        "sha256": sha_unchanged,
+                        "size": unchanged_asset.len()
+                    },
+                    {
+                        "path": "go2rtc/go2rtc.yaml",
+                        "url": format!("{base}/go2rtc.yaml"),
+                        "sha256": sha_yaml,
+                        "size": 16
+                    }
+                ]
+            });
+            (200, "application/json", manifest.to_string().into_bytes())
+        }
+        "/vietsage-station.exe" => (200, "application/octet-stream", new_exe.to_vec()),
+        "/yolo26n.onnx" => (200, "application/octet-stream", new_model.to_vec()),
+        "/vietsage-logo.png" => {
+            unchanged_hits_srv.fetch_add(1, Ordering::SeqCst);
+            (200, "application/octet-stream", unchanged_asset.to_vec())
+        }
+        "/go2rtc.yaml" => {
+            yaml_hits_srv.fetch_add(1, Ordering::SeqCst);
+            (200, "application/octet-stream", b"default_template".to_vec())
+        }
+        _ => (404, "text/plain", b"not found".to_vec()),
+    });
+    *base_url_slot.lock().unwrap() = base_url.clone();
+
+    let manager = UpdateManager::new(UpdaterConfig {
+        enabled: true,
+        current_version: "1.0.0".to_string(),
+        manifest_url: format!("{base_url}/latest.json"),
+        install_dir: install_dir.clone(),
+        exe_path: exe_path.clone(),
+        runtime_dir: runtime_dir.clone(),
+        listen_port: 19876,
+        allow_http_loopback: true,
+    });
+
+    let snap = test_must(manager.check_and_prepare(true), "check_and_prepare");
+    assert_eq!(snap.phase, UpdatePhase::ReadyToInstall);
+    assert_eq!(snap.available_version.as_deref(), Some("1.0.1"));
+    assert_eq!(unchanged_hits.load(Ordering::SeqCst), 0, "unchanged asset must be skipped");
+    assert_eq!(yaml_hits.load(Ordering::SeqCst), 0, "existing go2rtc.yaml must be preserved");
+
+    let launch = test_must(manager.prepare_apply(false), "prepare_apply");
+    assert!(launch.updater_exe.is_file());
+    assert!(launch.plan_path.is_file());
+    assert!(!launch.needs_elevation);
+
+    let plan: UpdatePlan = test_must(
+        serde_json::from_slice(&test_must(fs::read(&launch.plan_path), "read plan")),
+        "parse plan",
+    );
+    test_must(apply_update_plan(&plan), "apply_update_plan");
+
+    assert_eq!(test_must(fs::read(&exe_path), "read updated exe"), new_exe);
+    assert_eq!(
+        test_must(fs::read(install_dir.join("models/yolo26n.onnx")), "read updated model"),
+        new_model
+    );
+    assert_eq!(
+        test_must(fs::read(install_dir.join("camera_settings.json")), "camera_settings preserved"),
+        user_cam_cfg
+    );
+    assert_eq!(
+        test_must(fs::read(install_dir.join("go2rtc/go2rtc.yaml")), "go2rtc.yaml preserved"),
+        user_go2rtc_cfg
+    );
+}
+
+#[test]
+fn test_updater_rejects_corrupted_sha256_and_rolls_back_on_apply_error() {
+    use vietsage_station::updater::{
+        apply_update_plan, PlannedFile, UpdateManager, UpdatePlan, UpdaterConfig,
+    };
+
+    let tmp = test_must(TempDir::new(), "rollback tempdir");
+    let install_dir = tmp.path().join("install");
+    let runtime_dir = tmp.path().join("runtime");
+    test_must(fs::create_dir_all(&install_dir), "create install dir");
+    let exe_path = install_dir.join("vietsage-station.exe");
+    test_must(fs::write(&exe_path, b"ORIGINAL_EXE"), "write original exe");
+
+    let base_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_url_srv = Arc::clone(&base_url_slot);
+    let base_url = spawn_mock_update_server(move |path| match path {
+        "/latest.json" => {
+            let base = base_url_srv.lock().unwrap().clone();
+            let manifest = json!({
+                "version": "1.0.2",
+                "files": [{
+                    "path": "vietsage-station.exe",
+                    "url": format!("{base}/bad.exe"),
+                    "sha256": "0".repeat(64),
+                    "size": 8
+                }]
+            });
+            (200, "application/json", manifest.to_string().into_bytes())
+        }
+        "/bad.exe" => (200, "application/octet-stream", b"TAMPERED".to_vec()),
+        _ => (404, "text/plain", Vec::new()),
+    });
+    *base_url_slot.lock().unwrap() = base_url.clone();
+
+    let manager = UpdateManager::new(UpdaterConfig {
+        enabled: true,
+        current_version: "1.0.0".to_string(),
+        manifest_url: format!("{base_url}/latest.json"),
+        install_dir: install_dir.clone(),
+        exe_path: exe_path.clone(),
+        runtime_dir: runtime_dir.clone(),
+        listen_port: 19877,
+        allow_http_loopback: true,
+    });
+    assert!(manager.check_and_prepare(true).is_err());
+    assert_eq!(test_must(fs::read(&exe_path), "read exe"), b"ORIGINAL_EXE");
+
+    // Verify apply_update_plan rolls back already-copied files if a subsequent file is invalid
+    let staging = runtime_dir.join("updates/staging/1.0.2");
+    test_must(fs::create_dir_all(&staging), "create staging");
+    let good_staged = staging.join("vietsage-station.exe");
+    test_must(fs::write(&good_staged, b"NEW_EXE"), "write staged exe");
+    let plan = UpdatePlan {
+        version: "1.0.2".to_string(),
+        install_dir: install_dir.clone(),
+        exe_path: exe_path.clone(),
+        runtime_dir,
+        listen_port: 19877,
+        relaunch_silent: false,
+        staging_dir: staging.clone(),
+        files: vec![
+            PlannedFile {
+                relative_path: "vietsage-station.exe".to_string(),
+                staged_path: good_staged,
+                sha256: hex::encode(Sha256::digest(b"NEW_EXE")),
+                skip_if_exists: false,
+            },
+            PlannedFile {
+                relative_path: "models/missing.onnx".to_string(),
+                staged_path: staging.join("does_not_exist.onnx"),
+                sha256: "a".repeat(64),
+                skip_if_exists: false,
+            },
+        ],
+    };
+    assert!(apply_update_plan(&plan).is_err());
+    assert_eq!(
+        test_must(fs::read(&exe_path), "rolled back exe"),
+        b"ORIGINAL_EXE"
+    );
+}
+
+#[tokio::test]
+async fn test_loopback_update_endpoints_and_health_version() {
+    use vietsage_station::updater::APP_VERSION;
+
+    let dir = test_must(TempDir::new(), "tempdir");
+    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(adapter),
+            "http://127.0.0.1:3000",
+        ),
+        "runtime",
+    );
+    let app = rt.router();
+
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .header("Host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let h_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(health.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(h_json.get("version").and_then(Value::as_str), Some(APP_VERSION));
+
+    let upd_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/app/update/status")
+                .header("Host", "127.0.0.1:8765")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_status.status(), StatusCode::OK);
+    let s_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(upd_status.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(s_json.get("enabled"), Some(&Value::Bool(false)));
+    assert_eq!(s_json.get("phase").and_then(Value::as_str), Some("disabledDev"));
+
+    // Cross-site request blocked
+    let blocked = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/app/update/check")
+                .header("Host", "127.0.0.1:8765")
+                .header("Sec-Fetch-Site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
 }

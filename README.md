@@ -69,3 +69,17 @@ cargo build --release
 - Dữ liệu ghép nối trạm, tài khoản (DPAPI) và hàng đợi sự kiện camera (`camera_outbox.db`) lưu tại `%APPDATA%\VietSage\Scanner` (hoặc `VIETSAGE_RUNTIME_DIR`).
 - Cấu hình camera lưu tại `camera_settings.json`.
 - Cần có `ffmpeg.exe` và `ffprobe.exe` trong `PATH` để chạy luồng camera RTSP / Video mẫu / Phone.
+
+## Cập nhật phiên bản (chỉ Production)
+
+- Chế độ `local-dev` và bản debug **tắt hoàn toàn** kiểm tra/tải/đẩy cập nhật.
+- Bản Production tự kiểm tra `latest.json` từ GitHub Releases (xác minh HTTPS + SHA-256 từng tệp thay đổi, bảo toàn `camera_settings.json`, `go2rtc/go2rtc.yaml` và dữ liệu `%APPDATA%`).
+- Đóng gói và đẩy bản cập nhật Production:
+
+```powershell
+# Đóng gói local vào dist\ và dist\release\vX.Y.Z\ (không bật local-dev)
+.\scripts\release-prod.ps1 -Bump patch -Notes "Mô tả thay đổi"
+
+# Hoặc build + commit version + đẩy tag để GitHub Actions tự phát hành Release
+.\scripts\release-prod.ps1 -Bump patch -Notes "Mô tả thay đổi" -Publish
+```

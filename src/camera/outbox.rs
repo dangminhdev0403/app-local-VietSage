@@ -77,6 +77,7 @@ impl CameraOutbox {
             "
             CREATE TABLE IF NOT EXISTS camera_outbox (
                 event_id TEXT PRIMARY KEY,
+                hotel_id TEXT NOT NULL DEFAULT '',
                 camera_id TEXT NOT NULL,
                 occurred_at TEXT NOT NULL,
                 delta INTEGER NOT NULL CHECK (delta > 0),
@@ -91,14 +92,61 @@ impl CameraOutbox {
             ",
         )
         .map_err(|e| format!("Không khởi tạo được bảng camera_outbox: {e}"))?;
+        Self::ensure_hotel_id_column(&conn)?;
         Ok(Self {
             database_path: path,
             conn: Mutex::new(conn),
         })
     }
 
+    fn ensure_hotel_id_column(conn: &Connection) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(camera_outbox)")
+            .map_err(|e| format!("Không kiểm tra được schema camera_outbox: {e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("Không đọc được schema camera_outbox: {e}"))?
+            .flatten()
+            .collect();
+        if !cols.iter().any(|c| c == "hotel_id") {
+            conn.execute(
+                "ALTER TABLE camera_outbox ADD COLUMN hotel_id TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| format!("Không cập nhật được cột hotel_id cho camera_outbox: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_all_pending(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        conn.execute("DELETE FROM camera_outbox WHERE delivered_at IS NULL", [])
+            .map_err(|e| format!("Không xóa được hàng đợi camera cũ: {e}"))
+    }
+
+    pub fn clear_other_hotels(&self, active_hotel_id: &str) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
+        conn.execute(
+            "DELETE FROM camera_outbox WHERE delivered_at IS NULL AND hotel_id != ?1",
+            params![active_hotel_id],
+        )
+        .map_err(|e| format!("Không cô lập được hàng đợi camera theo khách sạn: {e}"))
+    }
+
     pub fn enqueue(
         &self,
+        camera_id: &str,
+        delta: i64,
+        occurred_at: DateTime<Utc>,
+        event_id: Option<&str>,
+        snapshot_path: Option<&str>,
+    ) -> Result<CameraEvent, String> {
+        self.enqueue_for_hotel("", camera_id, delta, occurred_at, event_id, snapshot_path)
+    }
+
+    pub fn enqueue_for_hotel(
+        &self,
+        hotel_id: &str,
         camera_id: &str,
         delta: i64,
         occurred_at: DateTime<Utc>,
@@ -131,10 +179,10 @@ impl CameraOutbox {
         let conn = self.conn.lock().map_err(|_| "Outbox lock poisoned".to_string())?;
         conn.execute(
             "INSERT INTO camera_outbox (
-                event_id, camera_id, occurred_at, delta, snapshot_path, next_attempt_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                event_id, hotel_id, camera_id, occurred_at, delta, snapshot_path, next_attempt_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             ON CONFLICT (event_id) DO NOTHING",
-            params![key, camera_id, occurred_str, delta, snapshot, occurred_str],
+            params![key, hotel_id, camera_id, occurred_str, delta, snapshot, occurred_str],
         )
         .map_err(|e| format!("Outbox insert failed: {e}"))?;
 

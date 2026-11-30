@@ -162,10 +162,32 @@ impl SecurityPushStore {
                 [],
             );
         }
+        let has_hotel = Self::table_has_column(&conn, "event_spool", "hotel_id");
+        if !has_hotel {
+            let _ = conn.execute(
+                "ALTER TABLE event_spool ADD COLUMN hotel_id TEXT NOT NULL DEFAULT ''",
+                [],
+            );
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn clear_pending_events(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute("DELETE FROM event_spool WHERE uploaded_at IS NULL", []);
+        }
+    }
+
+    pub fn clear_pending_for_other_hotels(&self, active_hotel_id: &str) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "DELETE FROM event_spool WHERE uploaded_at IS NULL AND hotel_id != ?1",
+                params![active_hotel_id],
+            );
+        }
     }
 
     fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {

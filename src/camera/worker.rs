@@ -67,51 +67,6 @@ pub fn which_program(candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
-pub fn check_phone_adb(executable: &Path) -> Result<(), String> {
-    let mut cmd = Command::new(executable);
-    cmd.arg("devices")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = cmd
-        .output()
-        .map_err(|_| "ADB không phản hồi. Hãy cắm lại cáp USB rồi thử lại.".to_string())?;
-    if !output.status.success() {
-        return Err("ADB chưa khởi động được. Hãy cắm lại cáp USB rồi thử lại.".to_string());
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut has_device = false;
-    let mut has_unauthorized = false;
-    let mut has_offline = false;
-    for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let _serial = parts.next();
-        if let Some(state) = parts.next() {
-            match state {
-                "device" => has_device = true,
-                "unauthorized" => has_unauthorized = true,
-                "offline" => has_offline = true,
-                _ => {}
-            }
-        }
-    }
-    if has_device {
-        return Ok(());
-    }
-    if has_unauthorized {
-        return Err("Mở khóa điện thoại và bấm Cho phép gỡ lỗi USB, rồi thử lại.".to_string());
-    }
-    if has_offline {
-        return Err("Điện thoại đang ngoại tuyến trong ADB. Hãy cắm lại cáp rồi thử lại.".to_string());
-    }
-    Err("ADB chưa thấy điện thoại. Mở khóa máy, bật Gỡ lỗi USB và dùng cáp truyền dữ liệu.".to_string())
-}
-
 /// Convert RGB (0..255) to OpenCV-compatible HSV (H: 0..179, S: 0..255, V: 0..255).
 #[inline]
 fn rgb_to_cv_hsv(red: u8, green: u8, blue: u8) -> (i32, i32, i32) {
@@ -313,7 +268,49 @@ fn resolve_input(mode: &str, address: &str) -> Result<(Vec<String>, String, &'st
 }
 
 #[cfg(windows)]
+fn phone_adb_command(adb: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = Command::new(adb);
+    command.stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(windows)]
+fn connect_wireless_adb(adb: &Path) {
+    // ADB normally reconnects paired devices automatically through mDNS.
+    if phone_adb_command(adb)
+        .args(["-e", "get-state"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return;
+    }
+    let Ok(output) = phone_adb_command(adb).args(["mdns", "services"]).output() else {
+        return;
+    };
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut endpoints: Vec<_> = listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next()?;
+            if fields.next()? != "_adb-tls-connect._tcp" {
+                return None;
+            }
+            fields.next()
+        })
+        .collect();
+    endpoints.sort_unstable();
+    endpoints.dedup();
+    if let [endpoint] = endpoints.as_slice() {
+        let _ = phone_adb_command(adb).args(["connect", endpoint]).output();
+    }
+}
+
+#[cfg(windows)]
 fn open_phone_scrcpy(
+    wirelessly: bool,
     stop: &Arc<AtomicBool>,
     emit_status: &dyn Fn(&str),
 ) -> Result<(std::fs::File, Child), String> {
@@ -338,10 +335,31 @@ fn open_phone_scrcpy(
         candidate.is_file().then_some(candidate)
     });
     let exe = exe.ok_or_else(|| "Không tìm thấy scrcpy trên máy này.".to_string())?;
-
-    emit_status("Đang mở camera sau của điện thoại qua USB…");
     let adb = which_program(&["adb.exe"]).unwrap_or_else(|| exe.with_file_name("adb.exe"));
-    check_phone_adb(&adb)?;
+
+    let transport = if wirelessly { "Wi-Fi" } else { "USB" };
+    emit_status(&format!("Đang mở camera sau qua {transport}…"));
+    let selector = if wirelessly { "-e" } else { "-d" };
+    if wirelessly {
+        connect_wireless_adb(&adb);
+    }
+    let state = phone_adb_command(&adb)
+        .args([selector, "get-state"])
+        .output()
+        .map_err(|_| "Không khởi chạy được ADB.".to_string())?;
+    if !state.status.success() || state.stdout.trim_ascii() != b"device" {
+        let diagnostic = String::from_utf8_lossy(&state.stderr);
+        return Err(if diagnostic.contains("more than one") {
+            "ADB thấy nhiều thiết bị. Chỉ kết nối điện thoại cần dùng.".into()
+        } else if wirelessly {
+            "Bật và ghép đôi Gỡ lỗi không dây trên cùng mạng.".into()
+        } else {
+            "Dùng cáp dữ liệu, bật Gỡ lỗi USB và cấp quyền trên điện thoại.".into()
+        });
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Err("Đã dừng kết nối.".into());
+    }
 
     let pipe_name = format!(r"\\.\pipe\CameraReception-{}", Uuid::new_v4().simple());
     let pipe_wide: Vec<u16> = OsStr::new(&pipe_name)
@@ -369,7 +387,7 @@ fn open_phone_scrcpy(
 
     let mut cmd = Command::new(&exe);
     cmd.args([
-        "--select-usb",
+        if wirelessly { "--select-tcpip" } else { "--select-usb" },
         "--video-source=camera",
         "--camera-facing=back",
         "--camera-size=1280x720",
@@ -448,16 +466,32 @@ fn open_phone_scrcpy(
         unsafe { CloseHandle(handle) };
         let _ = child.kill();
         let _ = child.wait();
-        Err("Không nhận được hình từ scrcpy. Kiểm tra kết nối USB và quyền truy cập camera.".to_string())
+        Err("Không nhận được hình từ scrcpy. Kiểm tra quyền truy cập camera trên điện thoại.".to_string())
     }
 }
 
 #[cfg(not(windows))]
 fn open_phone_scrcpy(
+    _wirelessly: bool,
     _stop: &Arc<AtomicBool>,
     _emit_status: &dyn Fn(&str),
 ) -> Result<(std::fs::File, Child), String> {
     Err("Chế độ camera điện thoại chỉ hỗ trợ trên Windows.".to_string())
+}
+
+fn stop_child(child: Option<Child>) {
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn stop_video_decoder(child: &Mutex<Option<Child>>) {
+    let child = child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    stop_child(child);
 }
 
 fn write_packet(out: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
@@ -537,62 +571,102 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
         }
 
         emit_event("status", "Đang kết nối nguồn hình…");
-        let mut phone_proc: Option<Child> = None;
-        let stdin_cfg = if mode == "phone" {
-            let (pipe_file, proc_child) =
-                open_phone_scrcpy(&stop, &|msg| emit_event("status", msg))?;
-            phone_proc = Some(proc_child);
-            if stop.load(Ordering::Relaxed) {
-                if let Some(mut p) = phone_proc.take() {
-                    let _ = p.kill();
-                    let _ = p.wait();
-                }
-                return Ok(());
-            }
-            Stdio::from(pipe_file)
-        } else {
-            Stdio::null()
-        };
-
-        let mut cmd = Command::new(&ffmpeg);
-        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
-            .args(&input_args)
-            .args([
-                "-map",
-                "0:v:0",
-                "-an",
-                "-vf",
-                &frame_filter,
-                "-pix_fmt",
-                "rgb24",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
-            .stdin(stdin_cfg)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| "Không khởi chạy được FFmpeg.".to_string())?;
-        let raw_stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Không mở được ống đọc hình FFmpeg.".to_string())?;
-        let mut pipe = BufReader::with_capacity(256 * 1024, raw_stdout);
-        *ffmpeg_child
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
-
-        let started = Instant::now();
         let frame_bytes = (WIDTH as usize) * (HEIGHT as usize) * 3;
         let mut raw = vec![0_u8; frame_bytes];
+        let open_video = |phone: Option<(std::fs::File, Child)>| -> Result<_, String> {
+            let (stdin_cfg, phone_proc) = match phone {
+                Some((pipe, child)) => (Stdio::from(pipe), Some(child)),
+                None => (Stdio::null(), None),
+            };
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+                .args(&input_args)
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-an",
+                    "-vf",
+                    &frame_filter,
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .stdin(stdin_cfg)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let Ok(mut child) = cmd.spawn() else {
+                stop_child(phone_proc);
+                return Err("Không khởi chạy được FFmpeg.".into());
+            };
+            let Some(raw_stdout) = child.stdout.take() else {
+                stop_child(Some(child));
+                stop_child(phone_proc);
+                return Err("Không mở được ống đọc hình FFmpeg.".into());
+            };
+            let pipe = BufReader::with_capacity(256 * 1024, raw_stdout);
+            *ffmpeg_child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
+            Ok((pipe, phone_proc))
+        };
+
+        let (mut pipe, phone_proc) = if mode == "phone" {
+            let mut errors = Vec::new();
+            let mut video = None;
+            for (wirelessly, transport) in [(false, "USB"), (true, "Wi-Fi")] {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let attempt = (|| {
+                    let phone =
+                        open_phone_scrcpy(wirelessly, &stop, &|msg| emit_event("status", msg))?;
+                    let (mut pipe, phone_proc) = open_video(Some(phone))?;
+
+                    // A connected pipe can still produce no video. Require a decoded frame
+                    // before accepting this transport.
+                    let (done, wait) = std::sync::mpsc::channel();
+                    let watchdog = thread::spawn({
+                        let ffmpeg_child = Arc::clone(&ffmpeg_child);
+                        move || {
+                            if wait.recv_timeout(Duration::from_secs(12)).is_err() {
+                                stop_video_decoder(&ffmpeg_child);
+                            }
+                        }
+                    });
+                    let frame = pipe.read_exact(&mut raw);
+                    let _ = done.send(());
+                    let _ = watchdog.join();
+                    if frame.is_ok() {
+                        return Ok((pipe, phone_proc));
+                    }
+
+                    stop_video_decoder(&ffmpeg_child);
+                    stop_child(phone_proc);
+                    Err(input_error.to_string())
+                })();
+                match attempt {
+                    Ok(stream) => {
+                        video = Some(stream);
+                        break;
+                    }
+                    Err(error) => errors.push(format!("{transport}: {error}")),
+                }
+            }
+            video.ok_or_else(|| format!("Không mở được camera điện thoại. {}", errors.join(" ")))?
+        } else {
+            open_video(None)?
+        };
+
+        let started = Instant::now();
+        let mut first_frame_ready = phone_proc.is_some();
         let mut preview_payload = Vec::with_capacity(12 + 4096 + frame_bytes);
         let mut frame_number: u64 = 0;
 
@@ -600,15 +674,15 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
             if stop.load(Ordering::Relaxed) {
                 break Ok(());
             }
-            if pipe.read_exact(&mut raw).is_err() {
+            if !std::mem::take(&mut first_frame_ready) && pipe.read_exact(&mut raw).is_err() {
                 if stop.load(Ordering::Relaxed) {
                     break Ok(());
                 }
                 break Err(input_error.to_string());
             }
-            let det = detector
-                .detect_rgb(&raw, WIDTH as usize, HEIGHT as usize)
-                .map_err(|_| "Không khởi động được nhận diện ONNX. Hãy thử lại.".to_string())?;
+            let Ok(det) = detector.detect_rgb(&raw, WIDTH as usize, HEIGHT as usize) else {
+                break Err("Không khởi động được nhận diện ONNX. Hãy thử lại.".into());
+            };
             if stop.load(Ordering::Relaxed) {
                 break Ok(());
             }
@@ -650,18 +724,8 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
             }
         };
 
-        if let Some(mut c) = ffmpeg_child
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        if let Some(mut p) = phone_proc {
-            let _ = p.kill();
-            let _ = p.wait();
-        }
+        stop_video_decoder(&ffmpeg_child);
+        stop_child(phone_proc);
         loop_res
     })();
 

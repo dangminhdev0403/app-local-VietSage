@@ -28,6 +28,7 @@ pub struct ApiError {
     pub message: String,
     pub status: Option<u16>,
     pub is_network_error: bool,
+    pub body: Option<Value>,
 }
 
 impl ApiError {
@@ -36,6 +37,7 @@ impl ApiError {
             message: msg.into(),
             status: None,
             is_network_error: false,
+            body: None,
         }
     }
 
@@ -44,6 +46,16 @@ impl ApiError {
             message: msg.into(),
             status: Some(status),
             is_network_error: false,
+            body: None,
+        }
+    }
+
+    pub fn http_with_body(status: u16, msg: impl Into<String>, body: Option<Value>) -> Self {
+        Self {
+            message: msg.into(),
+            status: Some(status),
+            is_network_error: false,
+            body,
         }
     }
 
@@ -52,6 +64,7 @@ impl ApiError {
             message: msg.into(),
             status: None,
             is_network_error: true,
+            body: None,
         }
     }
 }
@@ -69,8 +82,11 @@ impl std::error::Error for ApiError {}
 pub struct WorkstationEnrollment {
     pub token: Option<String>,
     pub hotel_id: Option<String>,
+    pub hotel_name: Option<String>,
     pub workstation_id: Option<String>,
     pub base_url: Option<String>,
+    pub account_user_id: Option<String>,
+    pub auth_session_id: Option<String>,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
@@ -111,8 +127,11 @@ impl WorkstationCredentialStore {
         let enrollment = WorkstationEnrollment {
             token: Some(token.to_string()),
             hotel_id,
+            hotel_name: None,
             workstation_id,
             base_url,
+            account_user_id: None,
+            auth_session_id: None,
             disabled: false,
             pending_revocation: false,
         };
@@ -207,6 +226,156 @@ fn resolve_ca_file(host: &str) -> Option<PathBuf> {
     None
 }
 
+fn is_unfriendly_error_message(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "unauthorized"
+            | "forbidden"
+            | "bad request"
+            | "not found"
+            | "conflict"
+            | "too many requests"
+            | "throttlerexception: too many requests"
+            | "internal server error"
+            | "bad gateway"
+            | "service unavailable"
+            | "gateway timeout"
+            | "unprocessable entity"
+            | "request timeout"
+            | "internal error"
+    ) {
+        return true;
+    }
+    [
+        "prisma",
+        "postgres",
+        "sqlstate",
+        "does not exist",
+        "column \"",
+        "relation \"",
+        "econnrefused",
+        "etimedout",
+        "enotfound",
+        "traceback",
+        "typeerror",
+        "referenceerror",
+        "syntaxerror",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn value_to_message(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Array(items) => {
+            let parts: Vec<&str> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("; "))
+        }
+        _ => None,
+    }
+}
+
+fn extract_clean_error_message(parsed: Option<&Value>) -> Option<String> {
+    let root = parsed?;
+    let candidates = [
+        root.get("message"),
+        root.get("data").and_then(|d| d.get("message")),
+        root.get("error").and_then(|e| e.get("message")),
+        root.get("error"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(msg) = value_to_message(candidate)
+            && !is_unfriendly_error_message(&msg)
+        {
+            return Some(msg);
+        }
+    }
+    None
+}
+
+fn extract_error_code(parsed: Option<&Value>) -> Option<&str> {
+    let root = parsed?;
+    root.get("code")
+        .or_else(|| root.get("data").and_then(|d| d.get("code")))
+        .or_else(|| root.get("error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn format_http_error(status: u16, body: Option<&Value>) -> String {
+    if let Some(clean) = extract_clean_error_message(body) {
+        return clean;
+    }
+    match extract_error_code(body) {
+        Some("WORKSTATION_ALREADY_CONNECTED") => {
+            return "Khách sạn đã có trạm hoạt động. Hãy ngắt kết nối hoặc thay thế trạm cũ."
+                .to_string();
+        }
+        Some("AUTH_SCANNER_FORBIDDEN") => {
+            return "Tài khoản này chưa được phân quyền sử dụng VietSage Trạm lễ tân."
+                .to_string();
+        }
+        Some("SCANNER_AUTH_UNAVAILABLE") => {
+            return "Dịch vụ xác thực VietSage tạm thời bận. Vui lòng thử lại sau ít giây."
+                .to_string();
+        }
+        Some("INVALID_CREDENTIALS") => {
+            return "Email hoặc mật khẩu không đúng.".to_string();
+        }
+        Some("AUTH_TICKET_INVALID" | "AUTH_TICKET_EXPIRED" | "AUTH_TICKET_ALREADY_USED") => {
+            return "Liên kết xác thực đã hết hạn hoặc không hợp lệ. Vui lòng thử lại.".to_string();
+        }
+        _ => {}
+    }
+    match status {
+        400 | 422 => "Thông tin gửi lên không hợp lệ. Vui lòng kiểm tra lại.".to_string(),
+        401 => "Thông tin xác thực không đúng hoặc phiên làm việc đã hết hạn.".to_string(),
+        403 => "Tài khoản hoặc khách sạn chưa được cấp quyền cho thao tác này.".to_string(),
+        404 => "Không tìm thấy dữ liệu hoặc phiên làm việc tương ứng trên VietSage.".to_string(),
+        409 => "Trạng thái hiện tại đang xung đột với dữ liệu trên VietSage.".to_string(),
+        429 => "Bạn thử quá nhiều lần. Vui lòng đợi ít phút rồi thử lại.".to_string(),
+        502..=504 => {
+            "Máy chủ VietSage tạm thời chưa phản hồi. Vui lòng thử lại sau ít giây.".to_string()
+        }
+        500..=599 => format!(
+            "Máy chủ VietSage đang gặp sự cố tạm thời (mã {status}). Vui lòng thử lại sau."
+        ),
+        _ => format!("Yêu cầu chưa được VietSage chấp nhận (mã {status})."),
+    }
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "Kết nối tới VietSage quá thời gian chờ. Vui lòng kiểm tra mạng và thử lại.".to_string()
+    } else if err.is_connect() {
+        "Không thể kết nối tới máy chủ VietSage. Hãy kiểm tra mạng hoặc dịch vụ đang chạy."
+            .to_string()
+    } else {
+        "Mất kết nối khi trao đổi dữ liệu với VietSage. Vui lòng thử lại.".to_string()
+    }
+}
+
 pub fn request_json(
     url_str: &str,
     method: &str,
@@ -249,10 +418,10 @@ pub fn request_json(
 
     let client = builder
         .build()
-        .map_err(|e| ApiError::network(format!("Không khởi tạo được HTTP client: {e}")))?;
+        .map_err(|_| ApiError::network("Không khởi tạo được kết nối mạng tới VietSage."))?;
 
     let req_method = Method::from_bytes(method.as_bytes())
-        .map_err(|_| ApiError::value(format!("HTTP method không hợp lệ: {method}")))?;
+        .map_err(|_| ApiError::value("Phương thức HTTP không hợp lệ"))?;
     let mut req = client
         .request(req_method, parsed)
         .header("Accept", "application/json");
@@ -261,7 +430,7 @@ pub fn request_json(
     }
     if let Some(body) = payload {
         let bytes = serde_json::to_vec(body)
-            .map_err(|e| ApiError::value(format!("Không mã hóa được JSON: {e}")))?;
+            .map_err(|_| ApiError::value("Không thể đóng gói dữ liệu gửi lên VietSage."))?;
         req = req
             .header("Content-Type", "application/json")
             .body(bytes);
@@ -269,26 +438,20 @@ pub fn request_json(
 
     let resp = req
         .send()
-        .map_err(|e| ApiError::network(format!("Không kết nối được VietSage ({e})")))?;
+        .map_err(|e| ApiError::network(format_reqwest_error(&e)))?;
     let status = resp.status();
     let bytes = resp
         .bytes()
-        .map_err(|e| ApiError::network(format!("Không đọc được phản hồi VietSage ({e})")))?;
+        .map_err(|e| ApiError::network(format_reqwest_error(&e)))?;
 
     if !status.is_success() {
         let raw_body = String::from_utf8_lossy(&bytes[..bytes.len().min(16_384)]);
-        let detail = serde_json::from_str::<Value>(&raw_body)
-            .ok()
-            .and_then(|v| {
-                v.get("error")
-                    .or_else(|| v.get("message"))
-                    .and_then(|m| m.as_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        return Err(ApiError::http(
+        let parsed_err = serde_json::from_str::<Value>(&raw_body).ok();
+        let message = format_http_error(status.as_u16(), parsed_err.as_ref());
+        return Err(ApiError::http_with_body(
             status.as_u16(),
-            format!("VietSage từ chối ({}): {detail}", status.as_u16()),
+            message,
+            parsed_err,
         ));
     }
 
@@ -297,12 +460,12 @@ pub fn request_json(
         return Ok(Value::Object(Map::new()));
     }
     if bytes.len() > 262_144 {
-        return Err(ApiError::value("VietSage trả về dữ liệu không hợp lệ"));
+        return Err(ApiError::value("Máy chủ VietSage trả về dữ liệu quá lớn."));
     }
     let val: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| ApiError::value("VietSage trả về dữ liệu không hợp lệ"))?;
+        .map_err(|_| ApiError::value("Máy chủ VietSage trả về phản hồi không đúng định dạng."))?;
     if !val.is_object() {
-        return Err(ApiError::value("VietSage trả về dữ liệu không hợp lệ"));
+        return Err(ApiError::value("Máy chủ VietSage trả về phản hồi không đúng định dạng."));
     }
     Ok(val)
 }
@@ -318,10 +481,16 @@ struct AgentState {
     last_auth_error: Option<String>,
 }
 
+pub type OnFeaturesFn = Arc<dyn Fn(Option<String>, Vec<String>) + Send + Sync>;
+pub type OnAuthRejectedFn = Arc<dyn Fn() + Send + Sync>;
+
 pub struct WorkstationAgent {
     pub base_url: String,
     pub credential_store: Arc<WorkstationCredentialStore>,
     on_command: Arc<dyn Fn(Option<ActiveCommand>) + Send + Sync>,
+    on_features: Option<OnFeaturesFn>,
+    on_auth_rejected: Option<OnAuthRejectedFn>,
+    camera_enabled: Arc<AtomicBool>,
     interval: Duration,
     event_store: Option<Arc<SecurityPushStore>>,
     camera_outbox: Option<Arc<CameraOutbox>>,
@@ -343,6 +512,9 @@ impl WorkstationAgent {
             base_url: base_url.trim_end_matches('/').to_string(),
             credential_store,
             on_command,
+            on_features: None,
+            on_auth_rejected: None,
+            camera_enabled: Arc::new(AtomicBool::new(true)),
             interval,
             event_store,
             camera_outbox,
@@ -353,6 +525,18 @@ impl WorkstationAgent {
                 last_auth_error: None,
             }),
         }
+    }
+
+    pub fn with_entitlement_hooks(
+        mut self,
+        camera_enabled: Arc<AtomicBool>,
+        on_features: OnFeaturesFn,
+        on_auth_rejected: OnAuthRejectedFn,
+    ) -> Self {
+        self.camera_enabled = camera_enabled;
+        self.on_features = Some(on_features);
+        self.on_auth_rejected = Some(on_auth_rejected);
+        self
     }
 
     pub fn status(&self) -> String {
@@ -539,6 +723,20 @@ impl WorkstationAgent {
         if !self.credential_store.is_disabled()
             && self.credential_store.load().as_deref() == Some(token)
         {
+            if let Some(features_arr) = resp.get("enabledFeatures").and_then(Value::as_array) {
+                let features: Vec<String> = features_arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect();
+                if let Some(ref cb) = self.on_features {
+                    let hotel_id = self
+                        .credential_store
+                        .load_enrollment()
+                        .and_then(|e| e.hotel_id);
+                    cb(hotel_id, features);
+                }
+            }
             let cmd = resp.get("command").and_then(|c| {
                 let id = c.get("scanRequestId")?.as_str()?.to_string();
                 let exp = c.get("expiresAt")?.as_i64()?;
@@ -636,6 +834,9 @@ impl WorkstationAgent {
                         Err(err) => {
                             if matches!(err.status, Some(401 | 403)) {
                                 self.set_status("unavailable", Some("Trạm chưa được VietSage xác thực"));
+                                if let Some(ref cb) = self.on_auth_rejected {
+                                    cb();
+                                }
                                 self.sleep_interruptible(
                                     (self.interval * 5).min(Duration::from_secs(10)),
                                 );
@@ -644,19 +845,24 @@ impl WorkstationAgent {
                             self.set_status("offline", None);
                         }
                     }
-                    if let Err(err) = self.drain_events() {
-                        if err.status == Some(401) {
-                            self.set_status("unavailable", Some("Trạm chưa được VietSage xác thực"));
-                        }
-                    }
-                    if let Err(err) = self.drain_camera_events(None, 50) {
-                        if err.status == Some(401) {
-                            self.set_status("unavailable", Some("Trạm chưa được VietSage xác thực"));
-                        }
+                    self.handle_drain_result(self.drain_events());
+                    if self.camera_enabled.load(Ordering::Relaxed) {
+                        self.handle_drain_result(self.drain_camera_events(None, 50));
                     }
                 }
             }
             self.sleep_interruptible(self.interval);
+        }
+    }
+
+    fn handle_drain_result<T>(&self, res: Result<T, ApiError>) {
+        if let Err(err) = res
+            && matches!(err.status, Some(401 | 403))
+        {
+            self.set_status("unavailable", Some("Trạm chưa được VietSage xác thực"));
+            if let Some(ref cb) = self.on_auth_rejected {
+                cb();
+            }
         }
     }
 

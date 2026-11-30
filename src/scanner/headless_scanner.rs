@@ -56,6 +56,7 @@ pub struct HeadlessScannerEngine {
     ws_url: String,
     pub state: Arc<LocalState>,
     stop_flag: Arc<AtomicBool>,
+    enabled_flag: Arc<AtomicBool>,
     inner: Mutex<EngineInner>,
     get_agent_fn: AgentGetter,
     get_active_command_fn: CommandGetter,
@@ -84,6 +85,7 @@ impl HeadlessScannerEngine {
             ws_url,
             state: Arc::new(LocalState::new()),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            enabled_flag: Arc::new(AtomicBool::new(true)),
             inner: Mutex::new(EngineInner {
                 current_scan: None,
                 active_request_id: None,
@@ -126,6 +128,18 @@ impl HeadlessScannerEngine {
         }
     }
 
+    pub fn set_enabled(&self, enabled: bool) {
+        let was_enabled = self.enabled_flag.swap(enabled, Ordering::Relaxed);
+        if was_enabled && !enabled {
+            self.reset();
+        }
+    }
+
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled_flag.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
@@ -134,6 +148,11 @@ impl HeadlessScannerEngine {
         let mut retry_count = 0usize;
         let max_retries = 5usize;
         while !self.stop_flag.load(Ordering::Relaxed) {
+            if !self.enabled_flag.load(Ordering::Relaxed) {
+                retry_count = 0;
+                self.sleep_interruptible(Duration::from_secs(2));
+                continue;
+            }
             let st = self.state.get();
             if !st.online {
                 if retry_count < max_retries {
@@ -165,6 +184,9 @@ impl HeadlessScannerEngine {
     }
 
     pub fn on_message(&self, message: &Value) {
+        if !self.enabled_flag.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(obj) = message.as_object() else {
             return;
         };

@@ -7,7 +7,7 @@
 use std::env;
 use std::net::SocketAddr;
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -21,6 +21,9 @@ use vietsage_station::scanner::local_storage::get_appdata_dir;
 use vietsage_station::scanner::receiver_server::{is_port_in_use, ScannerRuntime, LISTEN_PORT};
 use vietsage_station::scanner::workstation_client::is_local_dev_mode;
 use vietsage_station::ui::station_window::{StationApp, UiCommand};
+use vietsage_station::updater::{
+    run_apply_update_cli, spawn_updater_helper, PendingUpdateLaunch,
+};
 
 fn resolve_listen_port() -> u16 {
     if is_local_dev_mode()
@@ -68,6 +71,11 @@ fn notify_foreground_instance(port: u16) -> bool {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+
+    if args.iter().any(|a| a == "--apply-update") {
+        let code = run_apply_update_cli(&args);
+        std::process::exit(code);
+    }
 
     if args.iter().any(|a| a == "--camera-worker") {
         let mut mode = String::new();
@@ -175,6 +183,8 @@ fn main() {
     };
 
     let scanner_ui = Arc::clone(&scanner);
+    let pending_update: Arc<Mutex<Option<PendingUpdateLaunch>>> = Arc::new(Mutex::new(None));
+    let pending_update_ui = Arc::clone(&pending_update);
     let _ = eframe::run_native(
         window_title,
         native_options,
@@ -185,9 +195,16 @@ fn main() {
                 camera_settings_path,
                 is_silent,
                 ui_cmd_rx,
+                pending_update_ui,
             )))
         }),
     );
 
     scanner.stop();
+
+    if let Some(launch) = pending_update.lock().ok().and_then(|mut g| g.take()) {
+        if let Err(err) = spawn_updater_helper(&launch, std::process::id()) {
+            eprintln!("Không khởi chạy được trình cập nhật: {err}");
+        }
+    }
 }

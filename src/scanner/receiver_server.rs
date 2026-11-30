@@ -11,13 +11,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -28,7 +28,7 @@ use url::Url;
 
 use crate::camera::outbox::CameraOutbox;
 use crate::scanner::account_client::{
-    AccountClient, AccountCredentialStore, AccountSettings, AccountSettingsStore,
+    AccountClient, AccountCredentialStore, AccountInfo, AccountSettings, AccountSettingsStore,
 };
 use crate::scanner::face_device_settings::FaceDeviceSettingsStore;
 use crate::scanner::headless_scanner::{ActiveCommand, HeadlessScannerEngine, ScanSubmitter};
@@ -36,6 +36,7 @@ use crate::scanner::hn212_client::READER_STATE_FRESHNESS_S;
 use crate::scanner::local_secrets::DpapiAdapter;
 use crate::scanner::local_storage::{
     atomic_write_text, clear_disconnect_marker, mark_explicit_disconnect, migrate_legacy_data,
+    DISCONNECT_MARKER,
 };
 use crate::scanner::pkce_flow::{build_account_connect_flow, build_device_connect_flow, ConnectFlow};
 use crate::scanner::security_push_protocol::{
@@ -47,8 +48,9 @@ use crate::scanner::security_push_server::{
 use crate::scanner::security_push_store::SecurityPushStore;
 use crate::scanner::workstation_client::{
     is_local_dev_host, is_local_dev_mode, request_json, WorkstationAgent,
-    WorkstationCredentialStore,
+    WorkstationCredentialStore, WorkstationEnrollment,
 };
+use crate::updater::{UpdateManager, UpdaterConfig, APP_VERSION, DEFAULT_UPDATE_MANIFEST_URL};
 
 pub const LISTEN_HOST: &str = "127.0.0.1";
 pub const LISTEN_PORT: u16 = 8765;
@@ -113,12 +115,32 @@ fn now_ms() -> i64 {
 
 pub struct WorkstationSettingsStore {
     pub path: PathBuf,
+    local_dev_override: Option<bool>,
 }
 
 impl WorkstationSettingsStore {
     #[must_use]
     pub const fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            local_dev_override: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn new_with_local_dev(path: PathBuf, local_dev: bool) -> Self {
+        Self {
+            path,
+            local_dev_override: Some(local_dev),
+        }
+    }
+
+    fn effective_local_dev(&self) -> bool {
+        self.local_dev_override.unwrap_or_else(is_local_dev_mode)
+    }
+
+    pub fn validate_stored_url(&self, value: &str) -> Result<String, String> {
+        Self::validate_base_url_with_dev(value, self.effective_local_dev())
     }
 
     pub fn validate_base_url(value: &str) -> Result<String, String> {
@@ -153,7 +175,7 @@ impl WorkstationSettingsStore {
     }
 
     pub fn save_base_url(&self, value: &str) -> Result<String, String> {
-        let origin = Self::validate_base_url(value)?;
+        let origin = self.validate_stored_url(value)?;
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -359,6 +381,15 @@ pub fn build_intake_payload(profile: &Map<String, Value>) -> Value {
     Value::Object(payload)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkstationBindConflict {
+    pub hotel_id: String,
+    pub message: String,
+    pub bound_by_email: Option<String>,
+    pub bound_by_role_name: Option<String>,
+}
+
 pub struct ScannerRuntime {
     pub runtime_dir: PathBuf,
     pub listen_port: u16,
@@ -372,13 +403,17 @@ pub struct ScannerRuntime {
     pub account_settings: Arc<AccountSettingsStore>,
     pub account_client: Arc<AccountClient>,
     pub headless_engine: Arc<HeadlessScannerEngine>,
+    pub updater: Arc<UpdateManager>,
+    camera_enabled: Arc<AtomicBool>,
     pending_command: Arc<Mutex<Option<ActiveCommand>>>,
     agent: Arc<Mutex<Option<Arc<WorkstationAgent>>>>,
     plugin_process: Arc<Mutex<Option<Child>>>,
     workstation_flow: Arc<Mutex<Option<Arc<ConnectFlow>>>>,
     workstation_flow_error: Arc<Mutex<Option<String>>>,
+    workstation_bind_conflict: Arc<Mutex<Option<WorkstationBindConflict>>>,
     account_flow: Arc<Mutex<Option<Arc<ConnectFlow>>>>,
     account_flow_error: Arc<Mutex<Option<String>>>,
+    last_context_sync: Arc<Mutex<Option<Instant>>>,
     show_window_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -390,12 +425,40 @@ impl ScannerRuntime {
         adapter: Option<Arc<dyn DpapiAdapter>>,
         show_window_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Arc<Self>, String> {
+        Self::new_internal(runtime_dir, listen_port, adapter, show_window_cb, None)
+    }
+
+    pub fn new_for_test_origin(
+        runtime_dir: PathBuf,
+        listen_port: u16,
+        adapter: Option<Arc<dyn DpapiAdapter>>,
+        base_url: &str,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_internal(runtime_dir, listen_port, adapter, None, Some(base_url))
+    }
+
+    fn new_internal(
+        runtime_dir: PathBuf,
+        listen_port: u16,
+        adapter: Option<Arc<dyn DpapiAdapter>>,
+        show_window_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+        test_origin: Option<&str>,
+    ) -> Result<Arc<Self>, String> {
         let _ = fs::create_dir_all(&runtime_dir);
         migrate_legacy_data(&runtime_dir, adapter.clone(), None);
 
-        let settings = Arc::new(WorkstationSettingsStore::new(
-            runtime_dir.join("workstation.json"),
-        ));
+        let settings = if let Some(origin) = test_origin {
+            let s = WorkstationSettingsStore::new_with_local_dev(
+                runtime_dir.join("workstation.json"),
+                true,
+            );
+            s.save_base_url(origin)?;
+            Arc::new(s)
+        } else {
+            Arc::new(WorkstationSettingsStore::new(
+                runtime_dir.join("workstation.json"),
+            ))
+        };
         let face_settings = Arc::new(FaceDeviceSettingsStore::new(
             runtime_dir.join("face_devices.json"),
             adapter.clone(),
@@ -416,18 +479,24 @@ impl ScannerRuntime {
         ));
         let account_settings = Arc::new(AccountSettingsStore::new(runtime_dir.join("account.json")));
 
-        let account_base = if is_local_dev_mode() {
+        let account_base = if let Some(origin) = test_origin {
+            settings
+                .validate_stored_url(origin)
+                .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
+        } else if is_local_dev_mode() {
             settings
                 .load_base_url()
                 .or_else(|| account_store.load().and_then(|c| c.base_url))
+                .and_then(|u| settings.validate_stored_url(&u).ok())
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
         } else {
             account_store
                 .load()
                 .and_then(|c| c.base_url)
                 .or_else(|| settings.load_base_url())
-        }
-        .and_then(|u| WorkstationSettingsStore::validate_base_url(&u).ok())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+                .and_then(|u| settings.validate_stored_url(&u).ok())
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        };
         let account_client = Arc::new(AccountClient::new(
             &account_base,
             Arc::clone(&account_store),
@@ -474,6 +543,35 @@ impl ScannerRuntime {
             Arc::new(build_intake_payload),
         );
 
+        headless_engine.set_enabled(false);
+
+        let updater_cfg = if test_origin.is_some() {
+            UpdaterConfig {
+                enabled: false,
+                current_version: APP_VERSION.to_string(),
+                manifest_url: DEFAULT_UPDATE_MANIFEST_URL.to_string(),
+                install_dir: runtime_dir.clone(),
+                exe_path: runtime_dir.join("vietsage-station.exe"),
+                runtime_dir: runtime_dir.clone(),
+                listen_port,
+                allow_http_loopback: true,
+            }
+        } else {
+            UpdaterConfig::for_production(runtime_dir.clone(), listen_port).unwrap_or_else(|_| {
+                UpdaterConfig {
+                    enabled: false,
+                    current_version: APP_VERSION.to_string(),
+                    manifest_url: DEFAULT_UPDATE_MANIFEST_URL.to_string(),
+                    install_dir: runtime_dir.clone(),
+                    exe_path: runtime_dir.join("vietsage-station.exe"),
+                    runtime_dir: runtime_dir.clone(),
+                    listen_port,
+                    allow_http_loopback: false,
+                }
+            })
+        };
+        let updater = UpdateManager::new(updater_cfg);
+
         Ok(Arc::new(Self {
             runtime_dir,
             listen_port,
@@ -487,13 +585,17 @@ impl ScannerRuntime {
             account_settings,
             account_client,
             headless_engine,
+            updater,
+            camera_enabled: Arc::new(AtomicBool::new(false)),
             pending_command,
             agent,
             plugin_process,
             workstation_flow: Arc::new(Mutex::new(None)),
             workstation_flow_error: Arc::new(Mutex::new(None)),
+            workstation_bind_conflict: Arc::new(Mutex::new(None)),
             account_flow: Arc::new(Mutex::new(None)),
             account_flow_error: Arc::new(Mutex::new(None)),
+            last_context_sync: Arc::new(Mutex::new(None)),
             show_window_cb,
             stop_flag: Arc::new(AtomicBool::new(false)),
         }))
@@ -507,27 +609,264 @@ impl ScannerRuntime {
         *lock_unpoisoned(&self.pending_command) = cmd.filter(|c| c.expires_at_ms > now_ms());
     }
 
-    #[must_use]
-    pub fn make_agent(&self, base_url: &str) -> Arc<WorkstationAgent> {
-        let cred_store = Arc::new(WorkstationCredentialStore::new(
+    fn workstation_store(&self) -> WorkstationCredentialStore {
+        WorkstationCredentialStore::new(
             self.runtime_dir.join("workstation.dpapi"),
             self.adapter.clone(),
-        ));
+        )
+    }
+
+    fn load_valid_enrollment_for(
+        &self,
+        account: &AccountInfo,
+        cred_store: &WorkstationCredentialStore,
+    ) -> Option<WorkstationEnrollment> {
+        if !account.is_logged_in {
+            return None;
+        }
+        let enrollment = cred_store.load_enrollment()?;
+        if enrollment.disabled || enrollment.pending_revocation {
+            return None;
+        }
+        let expected_user = enrollment.account_user_id.as_deref()?;
+        if account.user_id.as_deref() != Some(expected_user) {
+            return None;
+        }
+        if let Some(ws_sid) = enrollment.auth_session_id.as_deref()
+            && account.session_id.as_deref() != Some(ws_sid)
+        {
+            return None;
+        }
+        let hotel_id = enrollment.hotel_id.as_deref()?;
+        if !account.hotels.is_empty() && !account.hotels.iter().any(|h| h.id == hotel_id) {
+            return None;
+        }
+        Some(enrollment)
+    }
+
+    fn reconcile_workstation_for_account(&self, account: &AccountInfo) {
+        let cred_store = self.workstation_store();
+        if cred_store.is_pending_revocation() {
+            return;
+        }
+        if cred_store.load_enrollment().is_some()
+            && self.load_valid_enrollment_for(account, &cred_store).is_none()
+        {
+            cred_store.clear();
+            let _ = self.camera_outbox.clear_all_pending();
+            self.push_store.clear_pending_events();
+            self.receive_command(None);
+            self.headless_engine.reset();
+        }
+    }
+
+    /// Attempt automatic workstation binding after a fresh login.
+    /// Silently skips if: already bound, explicit disconnect marker present,
+    /// no eligible hotel, or hotel features disabled.
+    /// On 409 conflict (another PC holds the station), stores the conflict
+    /// for UI display but does NOT auto-replace.
+    fn try_auto_bind_workstation(self: &Arc<Self>, info: &AccountInfo) {
+        // Skip if explicit disconnect marker exists (user clicked "Ngắt kết nối trạm")
+        if self.runtime_dir.join(DISCONNECT_MARKER).exists() {
+            return;
+        }
+        // Skip if already bound
+        let cred_store = self.workstation_store();
+        if self.load_valid_enrollment_for(info, &cred_store).is_some() {
+            return;
+        }
+        // Skip if pending revocation
+        if cred_store.is_pending_revocation() {
+            return;
+        }
+        // Find target hotel
+        let target_hotel_id = info
+            .selected_hotel_id
+            .clone()
+            .or_else(|| info.hotels.first().map(|h| h.id.clone()));
+        let Some(target_hotel_id) = target_hotel_id else {
+            return;
+        };
+        // Check hotel has scanner or camera features
+        let has_features = info
+            .hotels
+            .iter()
+            .find(|h| h.id == target_hotel_id)
+            .is_some_and(|h| h.has_scanner() || h.has_camera());
+        if !has_features {
+            return;
+        }
+        // Attempt bind (replaceExisting = false → never auto-replace another PC)
+        let _ = self.bind_workstation_with_account(Some(target_hotel_id.as_str()), false);
+    }
+
+    #[must_use]
+    pub fn effective_features(&self) -> (bool, bool) {
+        let Some(account) = self.account_client.get_account_info() else {
+            return (false, false);
+        };
+        if !account.is_logged_in {
+            return (false, false);
+        }
+        let cred_store = self.workstation_store();
+        let enrollment = self.load_valid_enrollment_for(&account, &cred_store);
+        let bound_hotel_id = enrollment.as_ref().and_then(|e| e.hotel_id.as_deref());
+        let Some(hotel) = account.hotel_for(bound_hotel_id) else {
+            return (false, false);
+        };
+        (hotel.has_scanner(), hotel.has_camera())
+    }
+
+    pub fn sync_runtime_with_entitlements(self: &Arc<Self>) {
+        let cred_store = self.workstation_store();
+        let account = self.account_client.get_account_info();
+        let logged_in = account.as_ref().is_some_and(|a| a.is_logged_in);
+        let enrollment = account
+            .as_ref()
+            .and_then(|acc| self.load_valid_enrollment_for(acc, &cred_store));
+        let (can_scanner, can_camera) = self.effective_features();
+
+        self.headless_engine.set_enabled(logged_in && can_scanner);
+        self.camera_enabled
+            .store(logged_in && can_camera, Ordering::Release);
+
+        if !logged_in || !can_scanner {
+            self.receive_command(None);
+            self.headless_engine.reset();
+        }
+
+        if let Some(ref acc) = account
+            && acc.is_logged_in
+        {
+            let active_hotel_id = enrollment
+                .as_ref()
+                .and_then(|e| e.hotel_id.as_deref())
+                .or_else(|| acc.hotel_for(None).map(|h| h.id.as_str()));
+            if let Some(hid) = active_hotel_id {
+                let _ = self.camera_outbox.clear_other_hotels(hid);
+                self.push_store.clear_pending_for_other_hotels(hid);
+            }
+            if !can_camera {
+                let _ = self.camera_outbox.clear_all_pending();
+            }
+        }
+
+        let pending_revocation = cred_store.is_pending_revocation();
+        let want_agent =
+            pending_revocation || (logged_in && enrollment.is_some() && (can_scanner || can_camera));
+
+        if want_agent {
+            let already_running = lock_unpoisoned(&self.agent).is_some();
+            if !already_running {
+                let base_url = enrollment
+                    .as_ref()
+                    .and_then(|e| e.base_url.clone())
+                    .or_else(|| self.settings.load_base_url())
+                    .unwrap_or_else(|| self.account_client.base_url.clone());
+                if let Ok(origin) = self.settings.save_base_url(&base_url) {
+                    self.start_agent(&origin, None);
+                }
+            }
+        } else if let Some(old) = lock_unpoisoned(&self.agent).take() {
+            old.stop();
+        }
+    }
+
+    fn clear_local_session_artifacts(&self) {
+        if let Some(old) = lock_unpoisoned(&self.agent).take() {
+            old.stop();
+        }
+        self.headless_engine.set_enabled(false);
+        self.camera_enabled.store(false, Ordering::Release);
+        self.receive_command(None);
+        self.headless_engine.reset();
+        self.workstation_store().clear();
+        let _ = self.camera_outbox.clear_all_pending();
+        self.push_store.clear_pending_events();
+        *lock_unpoisoned(&self.workstation_flow) = None;
+        *lock_unpoisoned(&self.workstation_bind_conflict) = None;
+    }
+
+    fn handle_workstation_auth_rejected(self: &Arc<Self>) {
+        match self.account_client.fetch_account_context() {
+            Ok(_) => {
+                let cred_store = self.workstation_store();
+                if !cred_store.is_pending_revocation() {
+                    cred_store.clear();
+                }
+                if let Some(old) = lock_unpoisoned(&self.agent).take() {
+                    old.stop();
+                }
+                self.receive_command(None);
+                self.headless_engine.reset();
+                let _ = self.camera_outbox.clear_all_pending();
+                *lock_unpoisoned(&self.workstation_flow_error) = Some(
+                    "Trạm đã bị ngắt kết nối hoặc thay thế từ VietSage.".to_string(),
+                );
+                self.sync_runtime_with_entitlements();
+            }
+            Err(err)
+                if matches!(err.status, Some(401 | 403)) || !self.account_client.is_logged_in() =>
+            {
+                self.account_store.clear();
+                self.clear_local_session_artifacts();
+                *lock_unpoisoned(&self.account_flow_error) = Some(
+                    if err.message.trim().is_empty() {
+                        "Phiên đăng nhập đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại."
+                            .to_string()
+                    } else {
+                        err.message
+                    },
+                );
+                self.sync_runtime_with_entitlements();
+            }
+            Err(_) => {
+                self.sync_runtime_with_entitlements();
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn make_agent(self: &Arc<Self>, base_url: &str) -> Arc<WorkstationAgent> {
+        let cred_store = Arc::new(self.workstation_store());
         let cmd_slot = Arc::clone(&self.pending_command);
-        Arc::new(WorkstationAgent::new(
-            base_url,
-            cred_store,
-            Arc::new(move |cmd| {
-                *lock_unpoisoned(&cmd_slot) = cmd.filter(|c| c.expires_at_ms > now_ms());
-            }),
-            Duration::from_secs(1),
-            Some(Arc::clone(&self.push_store)),
-            Some(Arc::clone(&self.camera_outbox)),
-        ))
+        let weak_feat = Arc::downgrade(self);
+        let on_features: Arc<dyn Fn(Option<String>, Vec<String>) + Send + Sync> =
+            Arc::new(move |hotel_id, features| {
+                if let Some(rt) = weak_feat.upgrade() {
+                    if let Some(hid) = hotel_id {
+                        rt.account_client.update_hotel_features(&hid, &features);
+                    }
+                    rt.sync_runtime_with_entitlements();
+                }
+            });
+        let weak_auth = Arc::downgrade(self);
+        let on_auth_rejected: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(rt) = weak_auth.upgrade() {
+                thread::spawn(move || rt.handle_workstation_auth_rejected());
+            }
+        });
+        Arc::new(
+            WorkstationAgent::new(
+                base_url,
+                cred_store,
+                Arc::new(move |cmd| {
+                    *lock_unpoisoned(&cmd_slot) = cmd.filter(|c| c.expires_at_ms > now_ms());
+                }),
+                Duration::from_secs(1),
+                Some(Arc::clone(&self.push_store)),
+                Some(Arc::clone(&self.camera_outbox)),
+            )
+            .with_entitlement_hooks(
+                Arc::clone(&self.camera_enabled),
+                on_features,
+                on_auth_rejected,
+            ),
+        )
     }
 
     pub fn start_agent(
-        &self,
+        self: &Arc<Self>,
         base_url: &str,
         existing: Option<Arc<WorkstationAgent>>,
     ) -> Arc<WorkstationAgent> {
@@ -545,32 +884,77 @@ impl ScannerRuntime {
     }
 
     pub fn start_background_services(self: &Arc<Self>, rt_handle: &tokio::runtime::Handle) {
-        let cred_store = WorkstationCredentialStore::new(
-            self.runtime_dir.join("workstation.dpapi"),
-            self.adapter.clone(),
-        );
-        if let Some(enrollment) = cred_store.load_enrollment()
-            && let Some(base) = enrollment.base_url.or_else(|| self.settings.load_base_url())
-            && let Ok(origin) = self.settings.save_base_url(&base)
-        {
-            self.start_agent(&origin, None);
-        }
         self.push_server.start(rt_handle);
+        self.sync_runtime_with_entitlements();
         self.headless_engine.start();
 
-        let acct = Arc::clone(&self.account_client);
+        let weak_rt = Arc::downgrade(self);
         let stop = Arc::clone(&self.stop_flag);
         thread::spawn(move || {
+            let mut ticks_since_context: u32 = 300;
             while !stop.load(Ordering::Relaxed) {
-                acct.maintain_session();
+                let Some(rt) = weak_rt.upgrade() else {
+                    return;
+                };
+                rt.account_client.maintain_session();
+                if rt.account_client.is_logged_in() && ticks_since_context >= 300 {
+                    ticks_since_context = 0;
+                    match rt.account_client.fetch_account_context() {
+                        Ok(acc) => {
+                            rt.reconcile_workstation_for_account(&acc);
+                            *lock_unpoisoned(&rt.last_context_sync) = Some(Instant::now());
+                            *lock_unpoisoned(&rt.account_flow_error) = None;
+                        }
+                        Err(err) if matches!(err.status, Some(401 | 403)) => {
+                            if err.status == Some(403) {
+                                rt.account_store.clear();
+                            }
+                            rt.clear_local_session_artifacts();
+                            *lock_unpoisoned(&rt.account_flow_error) = Some(err.message);
+                        }
+                        Err(_) => {}
+                    }
+                    rt.sync_runtime_with_entitlements();
+                } else if !rt.account_client.is_logged_in() {
+                    rt.sync_runtime_with_entitlements();
+                    ticks_since_context = 300;
+                }
+                drop(rt);
                 for _ in 0..300 {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
+                    ticks_since_context = ticks_since_context.saturating_add(1);
                     thread::sleep(Duration::from_millis(100));
                 }
             }
         });
+
+        if self.updater.config().enabled {
+            let weak_upd = Arc::downgrade(self);
+            let stop_upd = Arc::clone(&self.stop_flag);
+            thread::spawn(move || {
+                for _ in 0..40 {
+                    if stop_upd.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                loop {
+                    if let Some(rt) = weak_upd.upgrade() {
+                        let _ = rt.updater.check_and_prepare(false);
+                    } else {
+                        return;
+                    }
+                    for _ in 0..216_000 {
+                        if stop_upd.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            });
+        }
     }
 
     pub fn stop(&self) {
@@ -583,29 +967,252 @@ impl ScannerRuntime {
     }
 
     pub fn open_vietsage(&self) {
-        let url = match self.account_client.get_web_ticket() {
-            Ok(u) => u,
-            Err(_) => format!("{}/dangnhap", self.account_client.base_url),
+        let trusted_handoff = self
+            .account_client
+            .get_account_info()
+            .is_some_and(|i| i.is_logged_in && i.trusted_web_handoff);
+        let url = if trusted_handoff {
+            match self.account_client.get_web_ticket() {
+                Ok(u) => u,
+                Err(_) => format!("{}/dangnhap", self.account_client.base_url),
+            }
+        } else {
+            format!("{}/dangnhap", self.account_client.base_url)
         };
         let _ = open::that(url);
     }
 
     pub fn open_foreground(&self) {
-        let pending_logout = self
-            .account_client
-            .get_account_info()
-            .is_some_and(|i| i.pending_logout);
-        if !self.account_client.should_auto_open_on_foreground(false) || pending_logout {
+        let Some(info) = self.account_client.get_account_info() else {
+            return;
+        };
+        if !info.is_logged_in
+            || info.pending_logout
+            || !self.account_client.should_auto_open_on_foreground(false)
+        {
             return;
         }
         self.open_vietsage();
     }
 
+    pub fn clear_ui_errors(&self) {
+        *lock_unpoisoned(&self.account_flow_error) = None;
+        *lock_unpoisoned(&self.workstation_flow_error) = None;
+    }
+
+    pub fn login_with_password(
+        self: &Arc<Self>,
+        email: &str,
+        password: &str,
+    ) -> Result<AccountInfo, String> {
+        *lock_unpoisoned(&self.account_flow_error) = None;
+        let info = self
+            .account_client
+            .login_with_password(email, password)
+            .map_err(|e| e.message)?;
+        let _ = self.settings.save_base_url(&self.account_client.base_url);
+        *lock_unpoisoned(&self.workstation_flow_error) = None;
+        *lock_unpoisoned(&self.workstation_bind_conflict) = None;
+        *lock_unpoisoned(&self.last_context_sync) = Some(Instant::now());
+        self.reconcile_workstation_for_account(&info);
+        self.sync_runtime_with_entitlements();
+        self.try_auto_bind_workstation(&info);
+        Ok(info)
+    }
+
+    pub fn refresh_account_context(self: &Arc<Self>) -> Result<AccountInfo, String> {
+        let res = self.account_client.fetch_account_context();
+        match res {
+            Ok(info) => {
+                *lock_unpoisoned(&self.account_flow_error) = None;
+                *lock_unpoisoned(&self.last_context_sync) = Some(Instant::now());
+                self.reconcile_workstation_for_account(&info);
+                self.sync_runtime_with_entitlements();
+                Ok(info)
+            }
+            Err(err) => {
+                if matches!(err.status, Some(401 | 403)) || !self.account_client.is_logged_in() {
+                    if err.status == Some(403) {
+                        self.account_store.clear();
+                    }
+                    self.clear_local_session_artifacts();
+                    *lock_unpoisoned(&self.account_flow_error) = Some(err.message.clone());
+                }
+                self.sync_runtime_with_entitlements();
+                Err(err.message)
+            }
+        }
+    }
+
+    pub fn select_hotel(self: &Arc<Self>, hotel_id: &str) -> Result<AccountInfo, String> {
+        let cred_store = self.workstation_store();
+        if let Some(account) = self.account_client.get_account_info()
+            && self.load_valid_enrollment_for(&account, &cred_store).is_some()
+        {
+            return Err("Hãy ngắt kết nối trạm hiện tại trước khi chuyển khách sạn.".to_string());
+        }
+        let info = self
+            .account_client
+            .set_selected_hotel_id(hotel_id)
+            .map_err(|e| e.message)?;
+        *lock_unpoisoned(&self.workstation_bind_conflict) = None;
+        *lock_unpoisoned(&self.workstation_flow_error) = None;
+        self.sync_runtime_with_entitlements();
+        Ok(info)
+    }
+
+    pub fn bind_workstation_with_account(
+        self: &Arc<Self>,
+        hotel_id: Option<&str>,
+        replace_existing: bool,
+    ) -> Result<Value, (StatusCode, Value)> {
+        let Some(account) = self
+            .account_client
+            .get_account_info()
+            .filter(|a| a.is_logged_in)
+        else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "Cần đăng nhập tài khoản VietSage trước khi kết nối trạm." }),
+            ));
+        };
+        let cred_store = self.workstation_store();
+        if cred_store.is_pending_revocation() {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({ "error": "Đang chờ VietSage xác nhận ngắt kết nối trạm cũ." }),
+            ));
+        }
+        if self.load_valid_enrollment_for(&account, &cred_store).is_some() {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({ "error": "Trạm này đã kết nối. Hãy ngắt kết nối trước nếu muốn đổi." }),
+            ));
+        }
+        let target_hotel_id = hotel_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| account.selected_hotel_id.clone())
+            .or_else(|| account.hotels.first().map(|h| h.id.clone()));
+        let Some(target_hotel_id) = target_hotel_id else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "Tài khoản chưa được phân quyền khách sạn nào." }),
+            ));
+        };
+
+        *lock_unpoisoned(&self.workstation_flow_error) = None;
+        *lock_unpoisoned(&self.workstation_bind_conflict) = None;
+
+        match self
+            .account_client
+            .bind_workstation(&target_hotel_id, replace_existing)
+        {
+            Ok(bound) => {
+                let origin = self
+                    .settings
+                    .save_base_url(&self.account_client.base_url)
+                    .unwrap_or_else(|_| self.account_client.base_url.clone());
+                if let Err(err) = cred_store.save_enrollment(&WorkstationEnrollment {
+                    token: Some(bound.token),
+                    hotel_id: Some(bound.hotel_id.clone()),
+                    hotel_name: bound.hotel_name.clone(),
+                    workstation_id: Some(bound.workstation_id.clone()),
+                    base_url: Some(origin),
+                    account_user_id: account.user_id,
+                    auth_session_id: account.session_id,
+                    disabled: false,
+                    pending_revocation: false,
+                }) {
+                    let msg = err.message;
+                    *lock_unpoisoned(&self.workstation_flow_error) = Some(msg.clone());
+                    return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": msg })));
+                }
+                clear_disconnect_marker(&self.runtime_dir);
+                let _ = self.camera_outbox.clear_other_hotels(&bound.hotel_id);
+                self.push_store.clear_pending_for_other_hotels(&bound.hotel_id);
+                self.sync_runtime_with_entitlements();
+                Ok(json!({
+                    "paired": true,
+                    "hotelId": bound.hotel_id,
+                    "hotelName": bound.hotel_name,
+                    "workstationId": bound.workstation_id,
+                    "enabledFeatures": bound.enabled_features,
+                }))
+            }
+            Err(err) => {
+                if err.status == Some(409) {
+                    let bound_by_email = err
+                        .body
+                        .as_ref()
+                        .and_then(|v| v.get("boundByEmail"))
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    let bound_by_role_name = err
+                        .body
+                        .as_ref()
+                        .and_then(|v| v.get("boundByRoleName"))
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    let conflict = WorkstationBindConflict {
+                        hotel_id: target_hotel_id,
+                        message: err.message.clone(),
+                        bound_by_email: bound_by_email.clone(),
+                        bound_by_role_name: bound_by_role_name.clone(),
+                    };
+                    *lock_unpoisoned(&self.workstation_bind_conflict) = Some(conflict);
+                    *lock_unpoisoned(&self.workstation_flow_error) = Some(err.message.clone());
+                    return Err((
+                        StatusCode::CONFLICT,
+                        json!({
+                            "error": "WORKSTATION_ALREADY_CONNECTED",
+                            "message": err.message,
+                            "boundByEmail": bound_by_email,
+                            "boundByRoleName": bound_by_role_name,
+                        }),
+                    ));
+                }
+                if err.status == Some(403) {
+                    let _ = self.account_client.fetch_account_context();
+                    self.sync_runtime_with_entitlements();
+                    *lock_unpoisoned(&self.workstation_flow_error) = Some(err.message.clone());
+                    return Err((StatusCode::FORBIDDEN, json!({ "error": err.message })));
+                }
+                if err.status == Some(401) {
+                    self.account_store.clear();
+                    self.clear_local_session_artifacts();
+                    *lock_unpoisoned(&self.account_flow_error) = Some(err.message.clone());
+                    self.sync_runtime_with_entitlements();
+                    return Err((StatusCode::UNAUTHORIZED, json!({ "error": err.message })));
+                }
+                *lock_unpoisoned(&self.workstation_flow_error) = Some(err.message.clone());
+                Err((StatusCode::BAD_REQUEST, json!({ "error": err.message })))
+            }
+        }
+    }
+
+    pub fn logout_account_and_disconnect(self: &Arc<Self>) -> bool {
+        *lock_unpoisoned(&self.account_flow) = None;
+        *lock_unpoisoned(&self.account_flow_error) = None;
+        self.clear_local_session_artifacts();
+        let success = self.account_client.logout();
+        // Clear disconnect marker so next login can auto-bind workstation.
+        // Logout itself implies disconnect; only explicit "Ngắt kết nối trạm"
+        // should prevent auto-bind.
+        clear_disconnect_marker(&self.runtime_dir);
+        self.sync_runtime_with_entitlements();
+        success
+    }
+
     pub fn device_connect_flow(self: &Arc<Self>) -> Result<String, String> {
+        if !self.account_client.is_logged_in() {
+            return Err("Cần đăng nhập tài khoản VietSage trước khi kết nối trạm.".to_string());
+        }
         let base_url = self
             .settings
             .load_base_url()
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+            .unwrap_or_else(|| self.account_client.base_url.clone());
         let agent = self.make_agent(&base_url);
         if agent.credential_store.load().is_some() {
             return Err("Hãy ngắt kết nối trạm hiện tại trước khi kết nối lại.".to_string());
@@ -636,7 +1243,7 @@ impl ScannerRuntime {
                             Ok(_) => {
                                 let _ = rt_self.settings.save_base_url(&base_url);
                                 clear_disconnect_marker(&rt_self.runtime_dir);
-                                rt_self.start_agent(&base_url, Some(agent));
+                                rt_self.sync_runtime_with_entitlements();
                             }
                             Err(err) => {
                                 let msg = if err.status == Some(409) {
@@ -675,15 +1282,11 @@ impl ScannerRuntime {
     }
 
     pub fn account_connect_flow(self: &Arc<Self>) -> Result<String, String> {
-        if self
-            .account_client
-            .get_account_info()
-            .is_some_and(|i| i.pending_logout)
-        {
-            return Err("Đang chờ VietSage xác nhận đăng xuất.".to_string());
-        }
         if self.account_client.is_logged_in() {
-            return Err("Hãy đăng xuất tài khoản hiện tại trước khi đăng nhập lại.".to_string());
+            return Err(
+                "Vui lòng đăng xuất tài khoản hiện tại trước khi đăng nhập tài khoản khác."
+                    .to_string(),
+            );
         }
         let flow = {
             let mut guard = lock_unpoisoned(&self.account_flow);
@@ -711,11 +1314,30 @@ impl ScannerRuntime {
                             .account_client
                             .exchange(&cb.code, &flow_clone.verifier)
                         {
-                            Ok(_) => None,
-                            Err(err) => Some(if is_local_dev_mode() {
-                                format!("Chưa thể liên kết tài khoản: {}", err.message)
+                            Ok(_) => match rt_self.account_client.fetch_account_context() {
+                                Ok(info) => {
+                                    let _ = rt_self
+                                        .settings
+                                        .save_base_url(&rt_self.account_client.base_url);
+                                    *lock_unpoisoned(&rt_self.last_context_sync) =
+                                        Some(Instant::now());
+                                    rt_self.reconcile_workstation_for_account(&info);
+                                    rt_self.sync_runtime_with_entitlements();
+                                    rt_self.try_auto_bind_workstation(&info);
+                                    None
+                                }
+                                Err(err) => {
+                                    if matches!(err.status, Some(401 | 403)) {
+                                        let _ = rt_self.account_client.logout();
+                                        rt_self.clear_local_session_artifacts();
+                                    }
+                                    Some(err.message)
+                                }
+                            },
+                            Err(err) => Some(if !err.message.trim().is_empty() {
+                                err.message
                             } else {
-                                "Chưa thể liên kết tài khoản. Vui lòng thử lại từ Scanner."
+                                "Chưa thể hoàn tất đăng nhập qua trình duyệt. Vui lòng thử lại."
                                     .to_string()
                             }),
                         }
@@ -723,10 +1345,10 @@ impl ScannerRuntime {
                         None
                     }
                 }
-                Err(err) => Some(if is_local_dev_mode() {
-                    format!("Chưa thể liên kết tài khoản: {err}")
+                Err(err) => Some(if !err.trim().is_empty() {
+                    err
                 } else {
-                    "Chưa thể liên kết tài khoản. Vui lòng thử lại từ Scanner.".to_string()
+                    "Chưa thể đăng nhập qua trình duyệt. Vui lòng thử lại.".to_string()
                 }),
             };
             if let Some(msg) = err_msg {
@@ -815,40 +1437,58 @@ impl ScannerRuntime {
         let base_url = self.settings.load_base_url();
         let secure_origin = base_url
             .as_deref()
-            .and_then(|u| WorkstationSettingsStore::validate_base_url(u).ok())
+            .and_then(|u| self.settings.validate_stored_url(u).ok())
             .is_some();
         let cred_path = self.runtime_dir.join("workstation.dpapi");
-        let cred_store = WorkstationCredentialStore::new(cred_path.clone(), self.adapter.clone());
-        let enrollment = if cred_path.exists() {
-            cred_store.load_enrollment()
+        let cred_store = self.workstation_store();
+        let account_info = self.account_client.get_account_info();
+        let account_logged_in = account_info.as_ref().is_some_and(|a| a.is_logged_in);
+        let enrollment = if account_logged_in && cred_path.exists() {
+            account_info
+                .as_ref()
+                .and_then(|acc| self.load_valid_enrollment_for(acc, &cred_store))
         } else {
             None
         };
         let pending_revocation = cred_store.is_pending_revocation();
-        let disabled = enrollment.as_ref().is_some_and(|e| e.disabled);
-        let paired = secure_origin && cred_path.exists() && !pending_revocation && !disabled;
-        let (status, auth_error) = lock_unpoisoned(&self.agent)
+        let paired = secure_origin && enrollment.is_some() && !pending_revocation;
+        let (status, auth_error) = if account_logged_in {
+            lock_unpoisoned(&self.agent)
+                .as_ref()
+                .map_or_else(|| ("offline".to_string(), None), |a| (a.status(), a.last_auth_error()))
+        } else {
+            ("offline".to_string(), None)
+        };
+        let (can_use_scanner, can_use_camera) = self.effective_features();
+        let selected_hotel = account_info
             .as_ref()
-            .map_or_else(
-                || ("offline".to_string(), None),
-                |a| (a.status(), a.last_auth_error()),
-            );
-        let account_info = self.account_client.get_account_info();
+            .and_then(|acc| acc.hotel_for(enrollment.as_ref().and_then(|e| e.hotel_id.as_deref())));
         json!({
             "baseUrl": if secure_origin { base_url } else { None },
             "serverUrl": self.account_client.base_url,
             "localDev": is_local_dev_mode(),
             "paired": paired,
             "pendingRevocation": pending_revocation,
+            "accountLoggedIn": account_logged_in,
+            "canUseScanner": can_use_scanner,
+            "canUseCamera": can_use_camera,
             "status": status,
             "authError": auth_error,
             "hotelId": enrollment.as_ref().and_then(|e| e.hotel_id.clone()),
+            "hotelName": enrollment
+                .as_ref()
+                .and_then(|e| e.hotel_name.clone())
+                .or_else(|| selected_hotel.map(|h| h.name.clone())),
             "workstationId": enrollment.as_ref().and_then(|e| e.workstation_id.clone()),
-            "headlessActive": true,
+            "headlessActive": account_logged_in && can_use_scanner,
             "connectionPending": lock_unpoisoned(&self.workstation_flow).is_some(),
             "connectionError": lock_unpoisoned(&self.workstation_flow_error).clone(),
+            "workstationConflict": lock_unpoisoned(&self.workstation_bind_conflict).clone(),
             "accountConnectionError": lock_unpoisoned(&self.account_flow_error).clone(),
             "account": account_info,
+            "appVersion": APP_VERSION,
+            "updaterEnabled": self.updater.config().enabled,
+            "update": self.updater.snapshot(),
         })
     }
 
@@ -860,9 +1500,10 @@ impl ScannerRuntime {
         })
     }
 
-    pub fn disconnect_workstation(&self) -> (Value, StatusCode) {
+    pub fn disconnect_workstation(self: &Arc<Self>) -> (Value, StatusCode) {
         *lock_unpoisoned(&self.workstation_flow) = None;
         *lock_unpoisoned(&self.workstation_flow_error) = None;
+        *lock_unpoisoned(&self.workstation_bind_conflict) = None;
         let _ = mark_explicit_disconnect(&self.runtime_dir);
         self.receive_command(None);
         self.headless_engine.reset();
@@ -870,7 +1511,7 @@ impl ScannerRuntime {
         let base_url = self
             .settings
             .load_base_url()
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+            .unwrap_or_else(|| self.account_client.base_url.clone());
         let existing_agent = lock_unpoisoned(&self.agent).clone();
         let target_agent = existing_agent
             .clone()
@@ -879,7 +1520,9 @@ impl ScannerRuntime {
         if disconnected {
             target_agent.stop();
             *lock_unpoisoned(&self.agent) = None;
-            self.settings.clear();
+            let _ = self.camera_outbox.clear_all_pending();
+            self.push_store.clear_pending_events();
+            self.sync_runtime_with_entitlements();
         } else if existing_agent.is_none() {
             self.start_agent(&base_url, Some(target_agent));
         }
@@ -931,7 +1574,11 @@ impl ScannerRuntime {
                 "/api/workstation/connect-flow",
                 post(post_workstation_connect_flow),
             )
+            .route("/api/workstation/bind", post(post_workstation_bind))
             .route("/api/workstation/pair", post(post_workstation_pair))
+            .route("/api/account/login", post(post_account_login))
+            .route("/api/account/context", get(get_account_context))
+            .route("/api/account/selected-hotel", put(put_account_selected_hotel))
             .route("/api/account/status", get(get_account_status))
             .route(
                 "/api/account/settings",
@@ -939,6 +1586,8 @@ impl ScannerRuntime {
             )
             .route("/api/account/connect-flow", post(post_account_connect_flow))
             .route("/api/account/logout", post(post_account_logout))
+            .route("/api/app/update/status", get(get_app_update_status))
+            .route("/api/app/update/check", post(post_app_update_check))
             .route("/api/device/enroll", post(post_removed_mock))
             .route("/api/mock-event", post(post_removed_mock))
             .fallback(any_not_found)
@@ -1080,6 +1729,7 @@ async fn get_health(State(st): State<Arc<ScannerRuntime>>, headers: HeaderMap) -
     let mut obj = Map::new();
     obj.insert("status".to_string(), Value::String("online".to_string()));
     obj.insert("mode".to_string(), Value::String("cccd-only".to_string()));
+    obj.insert("version".to_string(), Value::String(APP_VERSION.to_string()));
     if st.show_window_cb.is_some() {
         obj.insert("interface".to_string(), Value::String("windows".to_string()));
     }
@@ -1549,10 +2199,13 @@ async fn post_workstation_connect_flow(
     if let Err(r) = validate_loopback(&headers, st.listen_port) {
         return r.into_response();
     }
-    let cred_store = WorkstationCredentialStore::new(
-        st.runtime_dir.join("workstation.dpapi"),
-        st.adapter.clone(),
-    );
+    if !st.account_client.is_logged_in() {
+        return json_response(
+            &json!({ "error": "Cần đăng nhập tài khoản VietSage trước khi kết nối trạm." }),
+            StatusCode::UNAUTHORIZED,
+        );
+    }
+    let cred_store = st.workstation_store();
     if cred_store.is_pending_revocation() {
         return json_response(
             &json!({ "error": "Đang chờ VietSage xác nhận ngắt kết nối trạm cũ." }),
@@ -1565,7 +2218,7 @@ async fn post_workstation_connect_flow(
     }
 }
 
-async fn post_workstation_pair(
+async fn post_workstation_bind(
     State(st): State<Arc<ScannerRuntime>>,
     headers: HeaderMap,
     body: Bytes,
@@ -1573,57 +2226,136 @@ async fn post_workstation_pair(
     if let Err(r) = validate_loopback(&headers, st.listen_port) {
         return r.into_response();
     }
-    let cred_store = WorkstationCredentialStore::new(
-        st.runtime_dir.join("workstation.dpapi"),
-        st.adapter.clone(),
-    );
-    if cred_store.is_pending_revocation() {
+    let payload = if body.is_empty() {
+        Map::new()
+    } else {
+        match parse_json_object(&body) {
+            Ok(p) => p,
+            Err(r) => return r.into_response(),
+        }
+    };
+    let hotel_id = payload
+        .get("hotelId")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let replace_existing = payload.get("replaceExisting") == Some(&Value::Bool(true));
+    let res = tokio::task::spawn_blocking(move || {
+        st.bind_workstation_with_account(hotel_id.as_deref(), replace_existing)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "Lỗi xử lý nội bộ" }),
+        ))
+    });
+    match res {
+        Ok(val) => json_response(&val, StatusCode::CREATED),
+        Err((status, val)) => json_response(&val, status),
+    }
+}
+
+async fn post_workstation_pair(
+    State(st): State<Arc<ScannerRuntime>>,
+    headers: HeaderMap,
+    _body: Bytes,
+) -> Response {
+    if let Err(r) = validate_loopback(&headers, st.listen_port) {
+        return r.into_response();
+    }
+    if !st.account_client.is_logged_in() {
         return json_response(
-            &json!({ "error": "Đang chờ VietSage xác nhận ngắt kết nối trạm cũ." }),
-            StatusCode::CONFLICT,
+            &json!({ "error": "Cần đăng nhập tài khoản VietSage trước khi kết nối trạm." }),
+            StatusCode::UNAUTHORIZED,
         );
+    }
+    json_response(
+        &json!({ "error": "Ghép nối mã thủ công đã được thay thế bằng kết nối trực tiếp từ tài khoản VietSage." }),
+        StatusCode::FORBIDDEN,
+    )
+}
+
+async fn post_account_login(
+    State(st): State<Arc<ScannerRuntime>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = validate_loopback(&headers, st.listen_port) {
+        return r.into_response();
     }
     let payload = match parse_json_object(&body) {
         Ok(p) => p,
         Err(r) => return r.into_response(),
     };
-    let raw_base = payload
-        .get("baseUrl")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let base_url = match WorkstationSettingsStore::validate_base_url(raw_base) {
-        Ok(u) => u,
-        Err(e) => return json_response(&json!({ "error": e }), StatusCode::BAD_REQUEST),
-    };
-    let code = payload
-        .get("code")
+    let email = payload
+        .get("email")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim()
         .to_string();
+    let password = payload
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let res =
+        tokio::task::spawn_blocking(move || st.login_with_password(&email, &password))
+            .await
+            .unwrap_or_else(|_| Err("Lỗi xử lý đăng nhập nội bộ".to_string()));
+    match res {
+        Ok(info) => json_response(
+            &serde_json::to_value(info).unwrap_or(Value::Null),
+            StatusCode::OK,
+        ),
+        Err(e) => json_response(&json!({ "error": e }), StatusCode::UNAUTHORIZED),
+    }
+}
 
-    let agent = st.make_agent(&base_url);
-    if agent.credential_store.load().is_some() || lock_unpoisoned(&st.workstation_flow).is_some() {
+async fn get_account_context(
+    State(st): State<Arc<ScannerRuntime>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_loopback(&headers, st.listen_port) {
+        return r.into_response();
+    }
+    if !st.account_client.is_logged_in() {
         return json_response(
-            &json!({ "error": "Hãy hoàn tất hoặc ngắt kết nối trạm hiện tại trước." }),
-            StatusCode::CONFLICT,
+            &json!({ "error": "Chưa đăng nhập tài khoản VietSage." }),
+            StatusCode::UNAUTHORIZED,
         );
     }
-    let st_clone = Arc::clone(&st);
-    let res = tokio::task::spawn_blocking(move || {
-        let hotel_id = agent.pair(&code).map_err(|e| e.message)?;
-        st_clone.settings.save_base_url(&base_url)?;
-        clear_disconnect_marker(&st_clone.runtime_dir);
-        st_clone.start_agent(&base_url, Some(agent));
-        Ok::<String, String>(hotel_id)
-    })
-    .await
-    .unwrap_or_else(|_| Err("Internal error".to_string()));
-
+    let res = tokio::task::spawn_blocking(move || st.refresh_account_context())
+        .await
+        .unwrap_or_else(|_| Err("Không tải được ngữ cảnh tài khoản".to_string()));
     match res {
-        Ok(hotel_id) => json_response(
-            &json!({ "paired": true, "hotelId": hotel_id }),
-            StatusCode::CREATED,
+        Ok(info) => json_response(
+            &serde_json::to_value(info).unwrap_or(Value::Null),
+            StatusCode::OK,
+        ),
+        Err(e) => json_response(&json!({ "error": e }), StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn put_account_selected_hotel(
+    State(st): State<Arc<ScannerRuntime>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = validate_loopback(&headers, st.listen_port) {
+        return r.into_response();
+    }
+    let payload = match parse_json_object(&body) {
+        Ok(p) => p,
+        Err(r) => return r.into_response(),
+    };
+    let hotel_id = payload
+        .get("hotelId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match st.select_hotel(&hotel_id) {
+        Ok(info) => json_response(
+            &serde_json::to_value(info).unwrap_or(Value::Null),
+            StatusCode::OK,
         ),
         Err(e) => json_response(&json!({ "error": e }), StatusCode::BAD_REQUEST),
     }
@@ -1711,13 +2443,9 @@ async fn post_account_logout(State(st): State<Arc<ScannerRuntime>>, headers: Hea
     if let Err(r) = validate_loopback(&headers, st.listen_port) {
         return r.into_response();
     }
-    let success = tokio::task::spawn_blocking(move || {
-        *lock_unpoisoned(&st.account_flow) = None;
-        *lock_unpoisoned(&st.account_flow_error) = None;
-        st.account_client.logout()
-    })
-    .await
-    .unwrap_or(false);
+    let success = tokio::task::spawn_blocking(move || st.logout_account_and_disconnect())
+        .await
+        .unwrap_or(false);
     json_response(
         &json!({ "success": success, "pendingLogout": !success }),
         if success {
@@ -1736,6 +2464,39 @@ async fn post_removed_mock(State(st): State<Arc<ScannerRuntime>>, headers: Heade
         &json!({ "error": "Mô phỏng/nạp giả lập đã bị xóa. Hãy kết nối thiết bị SenseFace thực." }),
         StatusCode::NOT_FOUND,
     )
+}
+
+async fn get_app_update_status(
+    State(st): State<Arc<ScannerRuntime>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_loopback(&headers, st.listen_port) {
+        return r.into_response();
+    }
+    let snap = st.updater.snapshot();
+    json_response(
+        &serde_json::to_value(snap).unwrap_or(Value::Null),
+        StatusCode::OK,
+    )
+}
+
+async fn post_app_update_check(
+    State(st): State<Arc<ScannerRuntime>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = validate_loopback(&headers, st.listen_port) {
+        return r.into_response();
+    }
+    let res = tokio::task::spawn_blocking(move || st.updater.check_and_prepare(true))
+        .await
+        .unwrap_or_else(|_| Err("Lỗi kiểm tra cập nhật nội bộ.".to_string()));
+    match res {
+        Ok(snap) => json_response(
+            &serde_json::to_value(snap).unwrap_or(Value::Null),
+            StatusCode::OK,
+        ),
+        Err(err) => json_response(&json!({ "error": err }), StatusCode::BAD_REQUEST),
+    }
 }
 
 async fn any_not_found(State(st): State<Arc<ScannerRuntime>>, headers: HeaderMap) -> Response {

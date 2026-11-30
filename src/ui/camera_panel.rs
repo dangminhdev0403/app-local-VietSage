@@ -24,11 +24,14 @@ use crate::camera::profiles::{
 use crate::camera::relay::{register_stream, remove_stream, stream_name};
 use crate::camera::runtime::{CameraRuntime, CameraState};
 use crate::ui::theme::{
-    action_button, card_frame, count_badge, font_regular, font_semibold, hairline_divider,
-    modal_frame, notice_banner, paint_modal_backdrop, paint_status_dot, rt_bold, rt_regular,
-    rt_semibold, segmented_item, status_pill, toggle_switch, ButtonVariant, StatusTone, AMBER_INK,
-    BORDER, BOX_OUTSIDE, DANGER_INK, GREEN_BORDER, GREEN_INK, GREEN_SOFT, INK, MUTED, STAGE,
-    STAGE_BORDER, SUBTLE, SURFACE, SURFACE_HOVER, SURFACE_SUBTLE, ZONE_COLOR,
+    action_button, card_frame, confirm_modal, count_badge, font_regular, font_semibold,
+    hairline_divider, modal_frame, notice_banner, paint_modal_backdrop, paint_status_dot,
+    paint_vertical_gradient_pill, paint_viewfinder_corners, rt_bold, rt_regular, rt_semibold,
+    section_accent_bar, segmented_item, status_pill, toggle_switch, ButtonVariant, StatusTone,
+    AMBER_INK, AMBER_SOFT, BORDER, BOX_OUTSIDE, CHAMPAGNE_GOLD, DANGER, DANGER_BORDER, DANGER_DOT,
+    DANGER_INK, DANGER_SOFT, DEEP_FOREST, GREEN_BORDER, GREEN_INK, GREEN_SOFT, INK, MUTED, STAGE,
+    STAGE_BORDER, STAGE_IDLE_BOTTOM, STAGE_IDLE_TOP, SUBTLE, SURFACE, SURFACE_HOVER,
+    SURFACE_SUBTLE, ZONE_COLOR,
 };
 
 const RELAY_URL: &str = "rtsp://127.0.0.1:8554/";
@@ -266,7 +269,7 @@ impl CameraPanel {
                     }
                     "demo" => "Video mẫu để thử nhận diện ONNX và chỉnh vùng.".to_string(),
                     "phone" => {
-                        "Cắm điện thoại Android qua USB, bật Gỡ lỗi USB rồi bấm Bắt đầu."
+                        "Bật Gỡ lỗi USB hoặc ghép đôi Gỡ lỗi không dây trên Android."
                             .to_string()
                     }
                     _ => String::new(),
@@ -552,6 +555,8 @@ impl CameraPanel {
 
     fn show_sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            section_accent_bar(ui);
+            ui.add_space(4.0);
             ui.label(rt_semibold("Camera", 14.5, INK));
             count_badge(ui, self.profile_order.len());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -639,7 +644,7 @@ impl CameraPanel {
                     };
                     let right_galley = painter.layout_no_wrap(
                         right_text,
-                        font_semibold(11.5),
+                        font_semibold(12.0),
                         if st == CameraState::Live {
                             GREEN_INK
                         } else {
@@ -796,7 +801,7 @@ impl CameraPanel {
         egui::Frame::none()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .rounding(Rounding::same(8.0))
+            .rounding(Rounding::same(12.0))
             .inner_margin(Margin::symmetric(12.0, 8.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -823,6 +828,8 @@ impl CameraPanel {
 
         // Header + live pill
         ui.horizontal(|ui| {
+            section_accent_bar(ui);
+            ui.add_space(4.0);
             ui.label(rt_semibold("Lượt ra/vào", 14.5, INK));
             if let Some(st) = state_val {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -837,7 +844,7 @@ impl CameraPanel {
         egui::Frame::none()
             .fill(SURFACE_SUBTLE)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .rounding(Rounding::same(8.0))
+            .rounding(Rounding::same(10.0))
             .inner_margin(Margin::same(12.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -885,7 +892,7 @@ impl CameraPanel {
         egui::Frame::none()
             .fill(SURFACE_SUBTLE)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .rounding(Rounding::same(8.0))
+            .rounding(Rounding::same(18.0))
             .inner_margin(Margin::same(3.0))
             .show(ui, |ui| {
                 let inner_w = ui.available_width();
@@ -1018,15 +1025,15 @@ impl CameraPanel {
             response = response.on_hover_cursor(CursorIcon::Crosshair);
         }
         let painter = ui.painter_at(rect);
-        painter.rect(
-            rect,
-            Rounding::same(10.0),
-            STAGE,
-            Stroke::new(1.0_f32, STAGE_BORDER),
-        );
 
         let Some(selected_id) = self.selected_id.clone() else {
-            paint_canvas_placeholder(&painter, rect, "Chưa có camera nào", Some("Bấm + Thêm ở cột trái để cấu hình"));
+            paint_canvas_placeholder(
+                &painter,
+                rect,
+                StatusTone::Neutral,
+                "Chưa có camera nào",
+                Some("Bấm + Thêm ở cột trái để cấu hình"),
+            );
             return;
         };
 
@@ -1038,15 +1045,30 @@ impl CameraPanel {
 
         if !frame_ready {
             let st = self.camera_state(&selected_id);
-            let (title, hint) = match st {
-                CameraState::Connecting => ("Đang kết nối camera…", None),
-                CameraState::Stopping => ("Đang dừng luồng…", None),
-                CameraState::Error => ("Không nhận được tín hiệu", Some("Kiểm tra kết nối rồi bấm Bắt đầu")),
-                _ => ("Camera đang dừng", Some("Bấm Bắt đầu để xem trực tiếp")),
+            let (tone, title, hint) = match st {
+                CameraState::Connecting => (StatusTone::Warning, "Đang kết nối camera…", None),
+                CameraState::Stopping => (StatusTone::Warning, "Đang dừng luồng…", None),
+                CameraState::Error => (
+                    StatusTone::Danger,
+                    "Không nhận được tín hiệu",
+                    Some("Kiểm tra kết nối rồi bấm Bắt đầu"),
+                ),
+                _ => (
+                    StatusTone::Neutral,
+                    "Camera đang dừng",
+                    Some("Bấm Bắt đầu để xem trực tiếp"),
+                ),
             };
-            paint_canvas_placeholder(&painter, rect, title, hint);
+            paint_canvas_placeholder(&painter, rect, tone, title, hint);
             return;
         }
+
+        painter.rect(
+            rect,
+            Rounding::same(12.0),
+            STAGE,
+            Stroke::new(1.0_f32, STAGE_BORDER),
+        );
 
         if let Some(cam) = self.cameras.get(&selected_id) {
             let needs_upload = self.texture.is_none()
@@ -1235,7 +1257,7 @@ impl CameraPanel {
                 "PC cần truy cập được địa chỉ trong URL RTSP."
             }
         } else if mode_choice == "phone" {
-            "Dùng camera sau Android qua USB (ADB + scrcpy)."
+            "Dùng camera sau Android qua USB hoặc Wi-Fi (scrcpy)."
         } else {
             ""
         }
@@ -1347,7 +1369,7 @@ impl CameraPanel {
                             dlg.notice_tone = StatusTone::Neutral;
                             dlg.notice = match dlg.mode_choice.as_str() {
                                 "rtsp" => "PC cần truy cập được địa chỉ trong URL RTSP.".into(),
-                                "phone" => "Dùng camera sau Android qua USB (ADB + scrcpy).".into(),
+                                "phone" => "Dùng camera sau Android qua USB hoặc Wi-Fi (scrcpy).".into(),
                                 _ => String::new(),
                             };
                         }
@@ -1705,8 +1727,6 @@ impl CameraPanel {
         let Some(ref action) = self.confirm_action else {
             return;
         };
-        paint_modal_backdrop(ctx, "camera_confirm_backdrop");
-
         let (title, body, confirm_label, variant) = match action {
             ConfirmAction::ResetCounter => (
                 "Đặt lại số đếm",
@@ -1721,53 +1741,35 @@ impl CameraPanel {
                 ButtonVariant::Primary,
             ),
         };
-        let mut confirmed = false;
-        let mut cancelled = false;
-        egui::Window::new("camera_confirm_modal")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .frame(modal_frame())
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(370.0)
-            .max_width(370.0)
-            .show(ctx, |ui| {
-                ui.label(rt_semibold(title, 16.0, INK));
-                ui.add_space(8.0);
-                ui.add(egui::Label::new(rt_regular(body, 13.5, MUTED)).wrap());
-                ui.add_space(18.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action_button(ui, confirm_label, variant, true, Some(112.0), 34.0).clicked()
-                    {
-                        confirmed = true;
-                    }
-                    ui.add_space(4.0);
-                    if action_button(ui, "Hủy", ButtonVariant::Secondary, true, Some(80.0), 34.0)
-                        .clicked()
-                    {
-                        cancelled = true;
-                    }
-                });
-            });
-
-        if confirmed {
-            if let Some(act) = self.confirm_action.take() {
-                match act {
-                    ConfirmAction::ResetCounter => {
-                        if let Some(ref id) = self.selected_id
-                            && let Some(cam) = self.cameras.get_mut(id)
-                        {
-                            cam.reset();
+        match confirm_modal(
+            ctx,
+            "camera_confirm",
+            title,
+            body,
+            confirm_label,
+            variant,
+            112.0,
+        ) {
+            Some(true) => {
+                if let Some(act) = self.confirm_action.take() {
+                    match act {
+                        ConfirmAction::ResetCounter => {
+                            if let Some(ref id) = self.selected_id
+                                && let Some(cam) = self.cameras.get_mut(id)
+                            {
+                                cam.reset();
+                            }
                         }
-                    }
-                    ConfirmAction::ChangeRegion(r) => {
-                        self.apply_save_region(r);
+                        ConfirmAction::ChangeRegion(r) => {
+                            self.apply_save_region(r);
+                        }
                     }
                 }
             }
-        } else if cancelled {
-            self.confirm_action = None;
+            Some(false) => {
+                self.confirm_action = None;
+            }
+            None => {}
         }
     }
 
@@ -1803,37 +1805,116 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 fn paint_canvas_placeholder(
     painter: &egui::Painter,
     rect: Rect,
+    tone: StatusTone,
     title: &str,
     hint: Option<&str>,
 ) {
-    let center = rect.center();
-    // Minimal geometric viewfinder frame
-    let icon_rect = Rect::from_center_size(Pos2::new(center.x, center.y - 24.0), Vec2::new(40.0, 28.0));
-    painter.rect_stroke(
-        icon_rect,
-        Rounding::same(5.0),
-        Stroke::new(1.6_f32, Color32::from_rgb(0x47, 0x62, 0x67)),
+    let (bg_top, bg_bottom, card_border, corner_color, medallion_tint, icon_color, title_color) =
+        match tone {
+            StatusTone::Danger => (
+                Color32::from_rgb(0xFD, 0xF5, 0xF5),
+                Color32::from_rgb(0xF8, 0xEA, 0xEA),
+                DANGER_BORDER,
+                DANGER_DOT,
+                DANGER_SOFT,
+                DANGER,
+                DANGER_INK,
+            ),
+            StatusTone::Warning => (
+                STAGE_IDLE_TOP,
+                Color32::from_rgb(0xF7, 0xEF, 0xDA),
+                BORDER,
+                CHAMPAGNE_GOLD,
+                AMBER_SOFT,
+                AMBER_INK,
+                INK,
+            ),
+            StatusTone::Neutral | StatusTone::Success => (
+                STAGE_IDLE_TOP,
+                STAGE_IDLE_BOTTOM,
+                BORDER,
+                CHAMPAGNE_GOLD,
+                GREEN_SOFT,
+                DEEP_FOREST,
+                INK,
+            ),
+        };
+
+    // Soft botanical Ivory-Sage backdrop blending with cards and borders
+    paint_vertical_gradient_pill(
+        painter,
+        rect,
+        12.0,
+        bg_top,
+        bg_bottom,
+        Stroke::new(1.0_f32, card_border),
     );
-    painter.circle_stroke(
-        icon_rect.center(),
-        6.5,
-        Stroke::new(1.6_f32, Color32::from_rgb(0x47, 0x62, 0x67)),
+
+    // Subtle outer viewport corner marks inside the stage
+    if rect.width() > 140.0 && rect.height() > 110.0 {
+        paint_viewfinder_corners(
+            painter,
+            rect.shrink(16.0),
+            14.0,
+            Stroke::new(
+                1.4_f32,
+                Color32::from_rgba_unmultiplied(
+                    corner_color.r(),
+                    corner_color.g(),
+                    corner_color.b(),
+                    95,
+                ),
+            ),
+        );
+    }
+
+    let center = rect.center();
+    let icon_center = Pos2::new(center.x, center.y - 26.0);
+
+    // Center viewfinder brackets + Warm White camera medallion
+    paint_viewfinder_corners(
+        painter,
+        Rect::from_center_size(icon_center, Vec2::new(72.0, 52.0)),
+        8.0,
+        Stroke::new(2.0_f32, corner_color),
+    );
+    painter.circle_filled(icon_center, 22.0, SURFACE);
+    painter.circle_filled(icon_center, 18.0, medallion_tint);
+    painter.circle_stroke(icon_center, 22.0, Stroke::new(1.1_f32, card_border));
+
+    // Geometric camera icon inside medallion
+    let cam_body = Rect::from_center_size(
+        Pos2::new(icon_center.x, icon_center.y + 1.5),
+        Vec2::new(22.0, 14.5),
+    );
+    let cam_stroke = Stroke::new(1.6_f32, icon_color);
+    painter.rect(cam_body, Rounding::same(3.5), SURFACE, cam_stroke);
+    let cam_hump = Rect::from_center_size(
+        Pos2::new(icon_center.x, cam_body.top() - 1.5),
+        Vec2::new(8.5, 3.0),
+    );
+    painter.rect_filled(cam_hump, Rounding::same(1.5), icon_color);
+    painter.circle_stroke(cam_body.center(), 4.2, cam_stroke);
+    painter.circle_filled(
+        Pos2::new(cam_body.right() - 4.0, cam_body.top() + 3.8),
+        1.5,
+        corner_color,
     );
 
     painter.text(
-        Pos2::new(center.x, center.y + 12.0),
+        Pos2::new(center.x, center.y + 18.0),
         Align2::CENTER_CENTER,
         title,
-        font_semibold(14.5),
-        Color32::from_rgb(0xD5, 0xE4, 0xE3),
+        font_semibold(15.0),
+        title_color,
     );
     if let Some(sub) = hint {
         painter.text(
-            Pos2::new(center.x, center.y + 34.0),
+            Pos2::new(center.x, center.y + 40.0),
             Align2::CENTER_CENTER,
             sub,
             font_regular(12.5),
-            Color32::from_rgb(0x88, 0xA0, 0xA2),
+            MUTED,
         );
     }
 }
@@ -1844,9 +1925,9 @@ fn paint_canvas_badge(
     tone: StatusTone,
     label: &str,
 ) {
-    let galley = painter.layout_no_wrap(label.to_owned(), font_semibold(11.0), Color32::WHITE);
+    let galley = painter.layout_no_wrap(label.to_owned(), font_semibold(12.0), Color32::WHITE);
     let badge_w = galley.size().x + 26.0;
-    let badge_h = 24.0;
+    let badge_h = 26.0;
     let badge_rect = Rect::from_min_size(
         Pos2::new(canvas_rect.left() + 12.0, canvas_rect.top() + 12.0),
         Vec2::new(badge_w, badge_h),
@@ -1854,8 +1935,8 @@ fn paint_canvas_badge(
     painter.rect(
         badge_rect,
         Rounding::same(99.0),
-        Color32::from_rgba_unmultiplied(14, 23, 26, 200),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+        Color32::from_rgba_unmultiplied(14, 27, 22, 205),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0xE8, 0xD5, 0xA8, 60)),
     );
     paint_status_dot(
         painter,

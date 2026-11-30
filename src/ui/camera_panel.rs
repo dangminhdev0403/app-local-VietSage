@@ -563,13 +563,15 @@ impl CameraPanel {
         }
         if let Some(cam) = self.cameras.get_mut(key) {
             cam.stop();
-            if let Ok(sn) = stream_name(key) {
-                let _ = remove_stream(&sn);
-            }
             if manual && cam.session.is_none() {
                 cam.state = CameraState::Idle;
                 cam.message.clear();
             }
+        }
+        if let Ok(sn) = stream_name(key) {
+            thread::spawn(move || {
+                let _ = remove_stream(&sn);
+            });
         }
         self.update_inventory_snapshot();
         self.refresh_status_text();
@@ -1979,16 +1981,10 @@ impl CameraPanel {
                     dlg.confirm_delete = false;
                 }
             } else {
+                let _ = orig_mode;
                 self.stop_camera_by_id(&del_id, false);
                 self.cameras.remove(&del_id);
                 self.update_inventory_snapshot();
-                if orig_mode.as_deref() == Some("rtsp_direct") {
-                    thread::spawn(move || {
-                        if let Ok(n) = stream_name(&del_id) {
-                            let _ = remove_stream(&n);
-                        }
-                    });
-                }
                 self.dialog = None;
                 self.selected_id = self.profile_order.first().cloned();
                 self.refresh_status_text();
@@ -2116,8 +2112,7 @@ impl CameraPanel {
                 self.stop_camera_by_id(&key, false);
             }
             if let Some(cam) = self.cameras.get_mut(&key) {
-                cam.counting_mode = counting_mode;
-                cam.counting_line = counting_line;
+                cam.apply_counting_config(counting_mode, counting_line);
                 cam.photo_capture_enabled = photo_capture_enabled;
                 cam.camera_name = cam_name;
                 cam.photo_context_store = self.photo_context_store.clone();

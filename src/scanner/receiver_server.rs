@@ -414,6 +414,7 @@ pub struct ScannerRuntime {
     pub updater: Arc<UpdateManager>,
     camera_enabled: Arc<AtomicBool>,
     camera_workstation_hotel: Mutex<Option<String>>,
+    camera_workstation_id: Mutex<Option<String>>,
     pending_command: Arc<Mutex<Option<ActiveCommand>>>,
     agent: Arc<Mutex<Option<Arc<WorkstationAgent>>>>,
     plugin_process: Arc<Mutex<Option<Child>>>,
@@ -621,6 +622,7 @@ impl ScannerRuntime {
             updater,
             camera_enabled: Arc::new(AtomicBool::new(false)),
             camera_workstation_hotel: Mutex::new(None),
+            camera_workstation_id: Mutex::new(None),
             pending_command,
             agent,
             plugin_process,
@@ -660,8 +662,12 @@ impl ScannerRuntime {
     #[must_use]
     pub fn camera_monitor_context_full(&self) -> (bool, Option<String>, Option<String>) {
         let hotel_id = lock_unpoisoned(&self.camera_workstation_hotel).clone();
-        let workstation_id = self.active_camera_enrollment().and_then(|e| e.workstation_id);
-        (self.camera_enabled.load(Ordering::Acquire), hotel_id, workstation_id)
+        let workstation_id = lock_unpoisoned(&self.camera_workstation_id).clone();
+        (
+            self.camera_enabled.load(Ordering::Acquire),
+            hotel_id,
+            workstation_id,
+        )
     }
 
     #[must_use]
@@ -807,6 +813,9 @@ impl ScannerRuntime {
         self.headless_engine.set_enabled(logged_in && can_scanner);
         *lock_unpoisoned(&self.camera_workstation_hotel) =
             enrollment.as_ref().and_then(|enrollment| enrollment.hotel_id.clone());
+        *lock_unpoisoned(&self.camera_workstation_id) = enrollment
+            .as_ref()
+            .and_then(|enrollment| enrollment.workstation_id.clone());
         self.camera_enabled
             .store(logged_in && can_camera, Ordering::Release);
 
@@ -860,6 +869,7 @@ impl ScannerRuntime {
         self.headless_engine.set_enabled(false);
         self.camera_enabled.store(false, Ordering::Release);
         *lock_unpoisoned(&self.camera_workstation_hotel) = None;
+        *lock_unpoisoned(&self.camera_workstation_id) = None;
         self.receive_command(None);
         self.headless_engine.reset();
         self.workstation_store().clear();
@@ -886,6 +896,7 @@ impl ScannerRuntime {
                 self.headless_engine.reset();
                 let _ = self.camera_outbox.clear_all_pending();
                 *lock_unpoisoned(&self.camera_workstation_hotel) = None;
+                *lock_unpoisoned(&self.camera_workstation_id) = None;
                 self.camera_inventory.reset();
                 *lock_unpoisoned(&self.workstation_flow_error) = Some(
                     "Trạm đã bị ngắt kết nối hoặc thay thế từ VietSage.".to_string(),
@@ -2632,6 +2643,13 @@ fn is_allowed_origin(origin: &str, configured_base: &str) -> bool {
     false
 }
 
+fn attach_cors_origin(headers: &mut HeaderMap, origin: &str) {
+    if let Ok(val) = HeaderValue::from_str(origin) {
+        headers.insert("access-control-allow-origin", val);
+    }
+    headers.insert("vary", HeaderValue::from_static("Origin"));
+}
+
 async fn options_camera_event_photo(
     State(st): State<Arc<ScannerRuntime>>,
     headers: HeaderMap,
@@ -2652,10 +2670,7 @@ async fn options_camera_event_photo(
 
     let mut resp = StatusCode::NO_CONTENT.into_response();
     let h = resp.headers_mut();
-    h.insert(
-        "access-control-allow-origin",
-        HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
-    );
+    attach_cors_origin(h, origin);
     h.insert(
         "access-control-allow-methods",
         HeaderValue::from_static("POST, OPTIONS"),
@@ -2678,7 +2693,6 @@ async fn options_camera_event_photo(
             HeaderValue::from_static("true"),
         );
     }
-    h.insert("vary", HeaderValue::from_static("Origin"));
     resp
 }
 
@@ -2703,11 +2717,7 @@ async fn post_camera_event_photo(
 
     if body.is_empty() || body.len() > 65536 {
         let mut resp = (StatusCode::BAD_REQUEST, "Payload quá lớn hoặc rỗng").into_response();
-        resp.headers_mut().insert(
-            "access-control-allow-origin",
-            HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
-        );
-        resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+        attach_cors_origin(resp.headers_mut(), origin);
         return resp;
     }
 
@@ -2715,22 +2725,14 @@ async fn post_camera_event_photo(
         Ok(v) => v,
         Err(_) => {
             let mut resp = (StatusCode::BAD_REQUEST, "JSON không hợp lệ").into_response();
-            resp.headers_mut().insert(
-                "access-control-allow-origin",
-                HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
-            );
-            resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+            attach_cors_origin(resp.headers_mut(), origin);
             return resp;
         }
     };
 
     let Some(obj) = val.as_object() else {
         let mut resp = (StatusCode::BAD_REQUEST, "JSON phải là object").into_response();
-        resp.headers_mut().insert(
-            "access-control-allow-origin",
-            HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
-        );
-        resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+        attach_cors_origin(resp.headers_mut(), origin);
         return resp;
     };
 
@@ -2740,11 +2742,7 @@ async fn post_camera_event_photo(
         || obj.contains_key("filename")
     {
         let mut resp = (StatusCode::BAD_REQUEST, "Không chấp nhận đường dẫn tệp").into_response();
-        resp.headers_mut().insert(
-            "access-control-allow-origin",
-            HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
-        );
-        resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+        attach_cors_origin(resp.headers_mut(), origin);
         return resp;
     }
 
@@ -2752,11 +2750,7 @@ async fn post_camera_event_photo(
         Some(t) if !t.trim().is_empty() => t.trim(),
         _ => {
             let mut resp = (StatusCode::BAD_REQUEST, "Thiếu ticket").into_response();
-            resp.headers_mut().insert(
-                "access-control-allow-origin",
-                HeaderValue::from_str(origin).unwrap_or(HeaderValue::from_static("*")),
-            );
-            resp.headers_mut().insert("vary", HeaderValue::from_static("Origin"));
+            attach_cors_origin(resp.headers_mut(), origin);
             return resp;
         }
     };
@@ -2799,9 +2793,6 @@ async fn post_camera_event_photo(
     };
     let h = response.headers_mut();
     h.insert("cache-control", HeaderValue::from_static("no-store"));
-    if let Ok(origin) = HeaderValue::from_str(origin) {
-        h.insert("access-control-allow-origin", origin);
-    }
-    h.insert("vary", HeaderValue::from_static("Origin"));
+    attach_cors_origin(h, origin);
     response
 }

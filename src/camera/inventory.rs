@@ -204,6 +204,15 @@ impl CameraInventoryTracker {
 
     /// Record a successful sync completion.
     pub fn record_success(&self, synced_cameras: Vec<CameraInventoryItem>, now: Instant) {
+        // Hold snapshot lock while deciding whether dirty can be cleared so
+        // concurrent updates arriving during the in-flight HTTP request are not swallowed.
+        let snapshot_matches = {
+            let guard = self
+                .snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            matches!(&*guard, CameraInventorySnapshot::Valid(current) if current == &synced_cameras)
+        };
         *self
             .last_synced
             .lock()
@@ -217,7 +226,7 @@ impl CameraInventoryTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.retry_count.store(0, Ordering::Release);
-        self.dirty.store(false, Ordering::Release);
+        self.dirty.store(!snapshot_matches, Ordering::Release);
         self.sync_in_flight.store(false, Ordering::Release);
     }
 

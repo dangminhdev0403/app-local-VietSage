@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Duration, FixedOffset, Utc};
+use chrono::{DateTime, Duration, FixedOffset, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -426,8 +426,8 @@ impl PhotoStore {
             .map_err(|e| format!("Không mã hóa được hình ảnh JPEG: {e}"))?;
 
         let expires_at = captured_at + Duration::days(PHOTO_RETENTION_DAYS);
-        let captured_str = captured_at.to_rfc3339();
-        let expires_str = expires_at.to_rfc3339();
+        let captured_str = captured_at.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let expires_str = expires_at.to_rfc3339_opts(SecondsFormat::Micros, true);
 
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let folder = claim_photo_directory(&conn, label, &scope)?;
@@ -488,7 +488,9 @@ impl PhotoStore {
             .map_err(|e| format!("Lỗi truy vấn ảnh: {e}"))?;
 
         if let Some((path, owner, expires)) = record {
-            if owner != hotel_id || expires <= now.to_rfc3339() {
+            let expired = DateTime::parse_from_rfc3339(&expires)
+                .map_or(true, |dt| dt.with_timezone(&Utc) <= now);
+            if owner != hotel_id || expired {
                 return Ok(None);
             }
             let path = PathBuf::from(path);
@@ -501,17 +503,24 @@ impl PhotoStore {
             return Ok(None);
         };
         let expires = now + Duration::days(PHOTO_RETENTION_DAYS);
-        conn.execute(
-            "INSERT INTO managed_camera_photos (
-                event_id, hotel_id, camera_id, file_path, captured_at, expires_at, is_restored
-            ) VALUES (?1, ?2, 'restored', ?3, ?4, ?5, 1)
-            ON CONFLICT (event_id) DO UPDATE SET
-                file_path = excluded.file_path,
-                expires_at = excluded.expires_at,
-                is_restored = 1",
-            params![event_id, hotel_id, path.to_string_lossy(), now.to_rfc3339(), expires.to_rfc3339()],
-        )
-        .map_err(|e| format!("Không lập được chỉ mục ảnh khôi phục: {e}"))?;
+        let now_str = now.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let expires_str = expires.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let changed = conn
+            .execute(
+                "INSERT INTO managed_camera_photos (
+                    event_id, hotel_id, camera_id, file_path, captured_at, expires_at, is_restored
+                ) VALUES (?1, ?2, 'restored', ?3, ?4, ?5, 1)
+                ON CONFLICT (event_id) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    expires_at = excluded.expires_at,
+                    is_restored = 1
+                WHERE managed_camera_photos.hotel_id = excluded.hotel_id",
+                params![event_id, hotel_id, path.to_string_lossy(), now_str, expires_str],
+            )
+            .map_err(|e| format!("Không lập được chỉ mục ảnh khôi phục: {e}"))?;
+        if changed == 0 {
+            return Ok(None);
+        }
         Ok(Some(bytes))
     }
 
@@ -568,18 +577,25 @@ impl PhotoStore {
     /// Never touches unmanaged or arbitrary files placed in the folders.
     pub fn cleanup_expired_photos(&self, now: DateTime<Utc>) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let now_str = now.to_rfc3339();
         let mut stmt = conn
-            .prepare(
-                "SELECT event_id, file_path FROM managed_camera_photos
-                 WHERE expires_at <= ?1",
-            )
+            .prepare("SELECT event_id, file_path, expires_at FROM managed_camera_photos")
             .map_err(|e| format!("Lỗi truy vấn ảnh hết hạn: {e}"))?;
 
         let expired: Vec<(String, String)> = stmt
-            .query_map(params![now_str], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .map_err(|e| format!("Lỗi đọc danh sách ảnh hết hạn: {e}"))?
             .flatten()
+            .filter_map(|(event_id, file_path, expires_at)| {
+                let is_expired = DateTime::parse_from_rfc3339(&expires_at)
+                    .is_ok_and(|dt| dt.with_timezone(&Utc) <= now);
+                is_expired.then_some((event_id, file_path))
+            })
             .collect();
 
         let mut deleted_count = 0;

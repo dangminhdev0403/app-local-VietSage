@@ -603,6 +603,29 @@ impl CameraRuntime {
         }
     }
 
+    pub fn apply_counting_config(&mut self, mode: CountingMode, line: Option<CountingLine>) {
+        if self.counting_mode == mode && self.counting_line == line {
+            return;
+        }
+        let prev_total = self.counter.total();
+        self.counting_mode = mode;
+        self.counting_line = line;
+        if self.counting_mode == CountingMode::Crossing
+            && let Some(line) = self.counting_line
+        {
+            let mut crossing = CrossingCounter::new(line, 60.0);
+            crossing.total = prev_total;
+            self.counter = CounterMode::Crossing(crossing);
+        } else {
+            let appearance = AppearanceCounter {
+                total: prev_total,
+                ..Default::default()
+            };
+            self.counter = CounterMode::Appearance(appearance);
+        }
+        self.sync_daily_capture_state();
+    }
+
     pub fn start(&mut self, mode: &str, address: &str) {
         if self.session.is_some() {
             return;

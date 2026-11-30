@@ -3656,3 +3656,128 @@ async fn test_camera_photo_loopback_endpoint_ticket_redemption_and_cors() {
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn test_inventory_tracker_keeps_dirty_when_snapshot_changes_in_flight() {
+    use vietsage_station::camera::inventory::{
+        CameraInventoryItem, CameraInventorySnapshot, CameraInventoryStatus, CameraInventoryTracker,
+    };
+
+    let tracker = CameraInventoryTracker::new();
+    let t0 = Instant::now();
+    tracker.update_snapshot(CameraInventorySnapshot::Valid(vec![CameraInventoryItem {
+        camera_id: "cam-1".to_string(),
+        name: "Cam 1".to_string(),
+        status: CameraInventoryStatus::Connecting,
+    }]));
+
+    let payload = tracker.begin_sync().expect("sync payload");
+    // Camera transitions to Running while the Connecting sync is still in flight
+    tracker.update_snapshot(CameraInventorySnapshot::Valid(vec![CameraInventoryItem {
+        camera_id: "cam-1".to_string(),
+        name: "Cam 1".to_string(),
+        status: CameraInventoryStatus::Running,
+    }]));
+
+    tracker.record_success(payload.cameras, t0);
+    assert!(
+        tracker.should_sync(t0),
+        "In-flight snapshot change must stay dirty so Running is synced immediately"
+    );
+
+    let next_payload = tracker.begin_sync().expect("second sync payload");
+    assert_eq!(next_payload.cameras[0].status, CameraInventoryStatus::Running);
+    tracker.record_success(next_payload.cameras, t0);
+    assert!(
+        !tracker.should_sync(t0),
+        "Matching snapshot must clear dirty flag"
+    );
+}
+
+#[test]
+fn test_camera_live_unknown_camera_reports_source_unavailable() {
+    use vietsage_station::camera::inventory::{CameraInventorySnapshot, CameraInventoryTracker};
+    use vietsage_station::camera::live::{
+        LiveAnswerSubmitter, LiveCameraSessionItem, LiveSessionManager, SessionPhase,
+        ERROR_SOURCE_UNAVAILABLE,
+    };
+
+    struct MockSubmitter {
+        submitted: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl LiveAnswerSubmitter for MockSubmitter {
+        fn submit_live_answer(
+            &self,
+            session_id: &str,
+            _token: &str,
+            _answer_sdp: Option<&str>,
+            error_code: Option<&str>,
+        ) -> Result<Value, String> {
+            self.submitted
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), error_code.map(str::to_string)));
+            Ok(json!({ "success": true }))
+        }
+
+        fn is_token_valid(&self, _token: &str) -> bool {
+            true
+        }
+    }
+
+    let tracker = Arc::new(CameraInventoryTracker::new());
+    tracker.update_snapshot(CameraInventorySnapshot::Valid(vec![]));
+    let submitter = Arc::new(MockSubmitter {
+        submitted: Mutex::new(Vec::new()),
+    });
+    let manager = Arc::new(
+        LiveSessionManager::new(Some(Arc::clone(&tracker)))
+            .with_submitter(Arc::clone(&submitter) as Arc<dyn LiveAnswerSubmitter>),
+    );
+
+    manager.handle_sessions(
+        vec![LiveCameraSessionItem {
+            session_id: "sess-missing-1".to_string(),
+            camera_code: "cam-unknown".to_string(),
+            offer_sdp: "v=0\r\n".to_string(),
+            expires_at: (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339(),
+        }],
+        "tok",
+        Utc::now(),
+    );
+
+    for _ in 0..50 {
+        if manager
+            .get_session_phase("sess-missing-1")
+            .is_some_and(|p| matches!(p, SessionPhase::Failed { .. }))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        manager.get_session_phase("sess-missing-1"),
+        Some(SessionPhase::Failed {
+            error_code: ERROR_SOURCE_UNAVAILABLE.to_string()
+        })
+    );
+}
+
+#[test]
+fn test_camera_runtime_apply_counting_config_switches_live_counter() {
+    use vietsage_station::camera::geometry::CountingLine;
+    use vietsage_station::camera::profiles::CountingMode;
+    use vietsage_station::camera::runtime::{CameraRuntime, CounterMode};
+
+    let mut rt = CameraRuntime::new("cam-live-mode".to_string(), None);
+    assert!(matches!(rt.counter, CounterMode::Appearance(_)));
+
+    let line = CountingLine::new([100, 270], [860, 270], 1);
+    rt.apply_counting_config(CountingMode::Crossing, Some(line));
+    assert!(matches!(rt.counter, CounterMode::Crossing(_)));
+
+    rt.apply_counting_config(CountingMode::Appearance, None);
+    assert!(matches!(rt.counter, CounterMode::Appearance(_)));
+}

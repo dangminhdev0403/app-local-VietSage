@@ -671,8 +671,10 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
                     let target_stream = stream_name(&address).ok();
                     let ffmpeg_bin = ffmpeg.clone();
                     let stop_tee = Arc::clone(&stop);
+                    let attempt_stop = Arc::new(AtomicBool::new(false));
+                    let attempt_stop_tee = Arc::clone(&attempt_stop);
 
-                    thread::spawn(move || {
+                    let tee_handle = thread::spawn(move || {
                         let (web_tx, web_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(128);
                         let shared_header: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
                         let dropped_chunks = Arc::new(AtomicBool::new(false));
@@ -680,10 +682,13 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
                         let fw_thread = target_stream.map(|sn| {
                             let rtsp_url = format!("rtsp://127.0.0.1:8554/{sn}");
                             let stop_fw = Arc::clone(&stop_tee);
+                            let attempt_stop_fw = Arc::clone(&attempt_stop_tee);
                             let header_ref = Arc::clone(&shared_header);
                             let dropped_ref = Arc::clone(&dropped_chunks);
                             thread::spawn(move || {
-                                while !stop_fw.load(Ordering::Relaxed) {
+                                while !stop_fw.load(Ordering::Relaxed)
+                                    && !attempt_stop_fw.load(Ordering::Relaxed)
+                                {
                                     if !is_relay_rtsp_ready() {
                                         while web_rx.try_recv().is_ok() {}
                                         thread::sleep(Duration::from_millis(250));
@@ -750,7 +755,9 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
                                     let mut resync = MkvClusterResync::default();
                                     let mut disconnected = false;
                                     loop {
-                                        if stop_fw.load(Ordering::Relaxed) {
+                                        if stop_fw.load(Ordering::Relaxed)
+                                            || attempt_stop_fw.load(Ordering::Relaxed)
+                                        {
                                             break;
                                         }
                                         let chunk = match web_rx.recv_timeout(Duration::from_millis(200)) {
@@ -780,7 +787,10 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
                                     }
                                     drop(fw_stdin);
                                     stop_child(Some(fw_proc));
-                                    if disconnected || stop_fw.load(Ordering::Relaxed) {
+                                    if disconnected
+                                        || stop_fw.load(Ordering::Relaxed)
+                                        || attempt_stop_fw.load(Ordering::Relaxed)
+                                    {
                                         break;
                                     }
                                     thread::sleep(Duration::from_millis(500));
@@ -792,7 +802,10 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
                         let mut header_published = false;
                         let mut buf = [0_u8; 32768];
                         while let Ok(n) = scrcpy_pipe.read(&mut buf) {
-                            if n == 0 || stop_tee.load(Ordering::Relaxed) {
+                            if n == 0
+                                || stop_tee.load(Ordering::Relaxed)
+                                || attempt_stop_tee.load(Ordering::Relaxed)
+                            {
                                 break;
                             }
                             if decoder_stdin.write_all(&buf[..n]).is_err() {
@@ -824,7 +837,7 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
                     *ffmpeg_child
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decoder_child);
-                    Ok((pipe, Some(child)))
+                    Ok((pipe, Some((child, attempt_stop, tee_handle))))
                 }
                 None => {
                     let mut cmd = Command::new(&ffmpeg);
@@ -867,6 +880,15 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
             }
         };
 
+        let stop_phone_resources =
+            |phone_res: Option<(Child, Arc<AtomicBool>, thread::JoinHandle<()>)>| {
+                if let Some((phone_child, attempt_stop, tee_handle)) = phone_res {
+                    attempt_stop.store(true, Ordering::Relaxed);
+                    stop_child(Some(phone_child));
+                    let _ = tee_handle.join();
+                }
+            };
+
         let (mut pipe, phone_proc) = if mode == "phone" {
             let mut errors = Vec::new();
             let mut video = None;
@@ -898,7 +920,7 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
                     }
 
                     stop_video_decoder(&ffmpeg_child);
-                    stop_child(phone_proc);
+                    stop_phone_resources(phone_proc);
                     Err(input_error.to_string())
                 })();
                 match attempt {
@@ -975,7 +997,7 @@ pub fn run_worker_cli(mode: &str, model_path: Option<&str>) -> i32 {
         };
 
         stop_video_decoder(&ffmpeg_child);
-        stop_child(phone_proc);
+        stop_phone_resources(phone_proc);
         loop_res
     })();
 

@@ -216,10 +216,13 @@ impl LiveSessionManager {
                         return;
                     }
 
-                    let is_running = tracker
-                        .as_ref()
-                        .and_then(|t| t.get_camera_status(&camera_code))
-                        .is_none_or(|status| status == CameraInventoryStatus::Running);
+                    let is_running = match tracker.as_ref() {
+                        Some(t) => {
+                            t.get_camera_status(&camera_code)
+                                == Some(CameraInventoryStatus::Running)
+                        }
+                        None => true,
+                    };
 
                     if !is_running {
                         {

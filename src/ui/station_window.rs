@@ -21,7 +21,6 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, Predefin
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use url::Url;
 
-use crate::scanner::account_client::{AccountHotelInfo, AccountSettings};
 use crate::scanner::hn212_client::{ScannedCardPreview, READER_STATE_FRESHNESS_S};
 use crate::scanner::receiver_server::ScannerRuntime;
 use crate::scanner::workstation_client::is_local_dev_mode;
@@ -35,8 +34,7 @@ use crate::ui::theme::{
     load_brand_logo_texture, notice_banner, paint_botanical_background, paint_brand_logo,
     paint_cccd_empty_illustration, rt_bold, rt_regular, rt_semibold, section_accent_bar,
     segmented_item, status_pill, status_pill_with_icon, toggle_switch, ButtonIcon, ButtonVariant,
-    StatusTone, AMBER_BORDER, AMBER_SOFT, BORDER, GREEN_INK, INK, LIVE_DOT, MUTED, PLACEHOLDER,
-    SUBTLE, SURFACE, SURFACE_SUBTLE,
+    StatusTone, BORDER, GREEN_INK, INK, MUTED, SUBTLE, SURFACE_SUBTLE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,11 +152,9 @@ enum ActionResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TrayMenuState {
-    logged_in: bool,
     can_scanner: bool,
     can_camera: bool,
     paired: bool,
-    auto_open: bool,
     startup: bool,
     hide_startup: bool,
     updater_enabled: bool,
@@ -170,10 +166,6 @@ struct TrayMenuIds {
     id_open: MenuId,
     id_tab_scanner: Option<MenuId>,
     id_tab_camera: Option<MenuId>,
-    id_connect: Option<MenuId>,
-    id_auto_open: Option<MenuId>,
-    id_account_connect: Option<MenuId>,
-    id_account_logout: Option<MenuId>,
     id_check_hn212: Option<MenuId>,
     id_startup: Option<MenuId>,
     id_disconnect: Option<MenuId>,
@@ -185,7 +177,6 @@ struct TrayHandles {
     tray: TrayIcon,
     state: TrayMenuState,
     ids: TrayMenuIds,
-    item_auto_open: Option<CheckMenuItem>,
     item_startup: Option<CheckMenuItem>,
 }
 
@@ -219,12 +210,7 @@ pub struct StationApp {
     station_host: Option<String>,
     reader_status_label: String,
     reader_tone: StatusTone,
-    account_email: Option<String>,
-    account_role_name: Option<String>,
     hotel_name: Option<String>,
-    hotels: Vec<AccountHotelInfo>,
-    selected_hotel_id: Option<String>,
-    workstation_conflict: Option<(String, Option<String>)>,
     notice: String,
     notice_tone: StatusTone,
     notice_set_at: Option<Instant>,
@@ -233,21 +219,15 @@ pub struct StationApp {
     paired: bool,
     pending_connect: bool,
     pending_revocation: bool,
-    account_logged_in: bool,
-    was_account_logged_in: bool,
+    needs_disconnect: bool,
+    station_online: bool,
     can_use_scanner: bool,
     can_use_camera: bool,
-    auto_open_enabled: bool,
     startup_enabled: bool,
     hide_startup_toggle: bool,
 
-    login_email: String,
-    login_password: String,
-    show_password: bool,
-    login_trusted_pc: bool,
     busy: HashSet<String>,
     confirm_disconnect: bool,
-    confirm_logout: bool,
     confirm_update: bool,
     exiting: bool,
 
@@ -328,7 +308,6 @@ impl StationApp {
         });
         let hide_startup_toggle =
             local_dev || env::var("VIETSAGE_SCANNER_LOCAL_TEST").as_deref() == Ok("1");
-        let auto_open_enabled = scanner.account_settings.load().auto_open_on_foreground;
         let startup_enabled = !hide_startup_toggle && is_startup_enabled();
         let last_update_outcome = scanner.updater.startup_housekeeping();
         let update_snapshot = scanner.updater.snapshot();
@@ -398,7 +377,6 @@ impl StationApp {
         }));
 
         let tray_handles = create_tray(
-            auto_open_enabled,
             startup_enabled,
             hide_startup_toggle,
             update_snapshot.enabled,
@@ -429,12 +407,7 @@ impl StationApp {
             station_host: None,
             reader_status_label: "Đang kiểm tra".to_string(),
             reader_tone: StatusTone::Neutral,
-            account_email: None,
-            account_role_name: None,
             hotel_name: None,
-            hotels: Vec::new(),
-            selected_hotel_id: None,
-            workstation_conflict: None,
             notice: String::new(),
             notice_tone: StatusTone::Neutral,
             notice_set_at: None,
@@ -442,20 +415,14 @@ impl StationApp {
             paired: false,
             pending_connect: false,
             pending_revocation: false,
-            account_logged_in: false,
-            was_account_logged_in: false,
+            needs_disconnect: false,
+            station_online: false,
             can_use_scanner: false,
             can_use_camera: false,
-            auto_open_enabled,
             startup_enabled,
             hide_startup_toggle,
-            login_email: String::new(),
-            login_password: String::new(),
-            show_password: false,
-            login_trusted_pc: true,
             busy: HashSet::new(),
             confirm_disconnect: false,
-            confirm_logout: false,
             confirm_update: false,
             exiting: false,
             last_scanned_card: None,
@@ -539,23 +506,30 @@ impl StationApp {
         } else if pending {
             ("Đang chờ xác nhận", StatusTone::Warning)
         } else if paired {
-            if status_str == "online" {
-                ("Đã kết nối VietSage", StatusTone::Success)
-            } else {
-                ("Ngoại tuyến", StatusTone::Warning)
+            match status_str {
+                "online" => ("Đã kết nối VietSage", StatusTone::Success),
+                "starting" | "connecting" => ("Đang lấy quyền tính năng", StatusTone::Neutral),
+                _ => ("Trạm ngoại tuyến", StatusTone::Warning),
             }
         } else {
             ("Chưa kết nối", StatusTone::Neutral)
         };
+        if paired && !self.paired {
+            self.clear_notice();
+        }
         self.paired = paired;
+        self.station_online = status_str == "online";
         self.pending_connect = pending;
         self.pending_revocation = revoking;
+        self.needs_disconnect = !paired
+            && !revoking
+            && station.get("needsDisconnect").and_then(Value::as_bool) == Some(true);
         self.station_status_label = label.to_string();
         self.station_tone = tone;
         self.station_host = station
             .get("baseUrl")
-            .or_else(|| station.get("serverUrl"))
             .and_then(Value::as_str)
+            .or_else(|| station.get("serverUrl").and_then(Value::as_str))
             .and_then(|u| Url::parse(u).ok())
             .and_then(|u| u.host_str().map(str::to_owned));
 
@@ -577,118 +551,39 @@ impl StationApp {
         self.reader_status_label = reader_label.to_string();
         self.reader_tone = reader_tone;
 
-        let account = station.get("account").and_then(Value::as_object);
-        let signed_in = station
-            .get("accountLoggedIn")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| {
-                account
-                    .and_then(|a| a.get("isLoggedIn"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            });
-        self.account_logged_in = signed_in;
-        self.account_email = account
-            .and_then(|a| a.get("email"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        self.account_role_name = account
-            .and_then(|a| a.get("roleName"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        self.selected_hotel_id = account
-            .and_then(|a| a.get("selectedHotelId"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        self.hotels = account
-            .and_then(|a| a.get("hotels"))
-            .and_then(|v| serde_json::from_value::<Vec<AccountHotelInfo>>(v.clone()).ok())
-            .unwrap_or_default();
         self.hotel_name = station
             .get("hotelName")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|name| !name.trim().is_empty())
             .map(str::to_owned);
-        self.can_use_scanner = signed_in
+        self.can_use_scanner = paired
             && station
                 .get("canUseScanner")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        self.can_use_camera = signed_in
+        self.can_use_camera = paired
             && station
                 .get("canUseCamera")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-        self.workstation_conflict = station
-            .get("workstationConflict")
-            .and_then(Value::as_object)
-            .and_then(|obj| {
-                let msg = obj.get("message").and_then(Value::as_str)?.to_string();
-                let by_email = obj
-                    .get("boundByEmail")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
-                let by_role = obj
-                    .get("boundByRoleName")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
-                let detail = match (by_email, by_role) {
-                    (Some(em), Some(rn)) => Some(format!("Đang gắn bởi: {em} ({rn})")),
-                    (Some(em), None) => Some(format!("Đang gắn bởi: {em}")),
-                    _ => None,
-                };
-                Some((msg, detail))
-            });
-
-        if !self.was_account_logged_in && signed_in {
-            self.login_password.clear();
-            if matches!(self.notice_tone, StatusTone::Warning)
-                && self.notice.contains("trình duyệt")
-            {
-                self.clear_notice();
-            }
-        }
-        self.was_account_logged_in = signed_in;
-        if !signed_in {
+        if !paired && !self.needs_disconnect {
             self.confirm_disconnect = false;
-            self.confirm_logout = false;
+        }
+        match (self.can_use_scanner, self.can_use_camera) {
+            (true, false) => self.active_tab = StationTab::Scanner,
+            (false, true) => self.active_tab = StationTab::Camera,
+            _ => {}
         }
 
-        if (!signed_in || !self.can_use_camera)
-            && self.active_tab == StationTab::Camera
-            && self.can_use_scanner
-        {
-            self.active_tab = StationTab::Scanner;
-        }
-        if signed_in {
-            if !self.can_use_scanner && self.can_use_camera {
-                self.active_tab = StationTab::Camera;
-            } else if self.can_use_scanner && !self.can_use_camera {
-                self.active_tab = StationTab::Scanner;
-            }
-        }
-
-        if let Some(err) = station
-            .get("connectionError")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            if self.workstation_conflict.is_none() {
-                self.set_notice(StatusTone::Danger, err);
-            }
-        } else if let Some(err) = station
-            .get("accountConnectionError")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+        if let Some(err) = ["connectionError", "authError"]
+            .iter()
+            .filter_map(|key| station.get(*key).and_then(Value::as_str))
+            .find(|message| !message.trim().is_empty())
         {
             self.set_notice(StatusTone::Danger, err);
         }
 
-        self.auto_open_enabled = self.scanner.account_settings.load().auto_open_on_foreground;
         self.sync_tray_menu();
     }
 
@@ -713,11 +608,9 @@ impl StationApp {
             return;
         };
         let next_state = TrayMenuState {
-            logged_in: self.account_logged_in,
             can_scanner: self.can_use_scanner,
             can_camera: self.can_use_camera,
             paired: self.paired,
-            auto_open: self.auto_open_enabled,
             startup: self.startup_enabled,
             hide_startup: self.hide_startup_toggle,
             updater_enabled: self.update_snapshot.enabled,
@@ -735,7 +628,6 @@ impl StationApp {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(built.ids.id_exit.clone());
         tray.ids = built.ids;
-        tray.item_auto_open = built.item_auto_open;
         tray.item_startup = built.item_startup;
     }
 
@@ -758,69 +650,6 @@ impl StationApp {
                 let _ = tx.send(ActionResult::Notice(tone, m));
             }
             let _ = tx.send(ActionResult::Finished(key.to_string()));
-        });
-    }
-
-    fn run_login_with_password(&mut self) {
-        let email = self.login_email.trim().to_string();
-        let password = std::mem::take(&mut self.login_password);
-        let trusted_consent = self.login_trusted_pc;
-        self.run_bg_action("account_login", true, move |scanner| {
-            match scanner.login_with_password_with_consent(&email, &password, trusted_consent) {
-                Ok(_) => None,
-                Err(msg) => Some((StatusTone::Danger, msg)),
-            }
-        });
-    }
-
-    fn run_bind_workstation(&mut self, replace_existing: bool) {
-        let hotel_id = self.selected_hotel_id.clone();
-        let key = if replace_existing {
-            "bind_replace"
-        } else {
-            "connect"
-        };
-        self.run_bg_action(key, true, move |scanner| {
-            match scanner.bind_workstation_with_account(hotel_id.as_deref(), replace_existing) {
-                Ok(_) => None,
-                Err((status, val)) => {
-                    if status == axum::http::StatusCode::CONFLICT
-                        || val.get("error").and_then(Value::as_str)
-                            == Some("WORKSTATION_ALREADY_CONNECTED")
-                    {
-                        return None;
-                    }
-                    let msg = val
-                        .get("message")
-                        .or_else(|| val.get("error"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Chưa thể kết nối trạm VietSage.")
-                        .to_string();
-                    Some((StatusTone::Danger, msg))
-                }
-            }
-        });
-    }
-
-    fn run_select_hotel(&mut self, hotel_id: String) {
-        self.selected_hotel_id = Some(hotel_id.clone());
-        self.run_bg_action("select_hotel", true, move |scanner| {
-            match scanner.select_hotel(&hotel_id) {
-                Ok(_) => None,
-                Err(e) => Some((StatusTone::Danger, e)),
-            }
-        });
-    }
-
-    fn run_refresh_context(&mut self) {
-        self.run_bg_action("refresh_context", true, |scanner| {
-            match scanner.refresh_account_context() {
-                Ok(_) => Some((
-                    StatusTone::Success,
-                    "Đã cập nhật quyền tính năng từ VietSage.".to_string(),
-                )),
-                Err(e) => Some((StatusTone::Danger, e)),
-            }
         });
     }
 
@@ -868,10 +697,6 @@ impl StationApp {
     }
 
     fn run_action(&mut self, key: &'static str) {
-        if key == "connect" {
-            self.run_bind_workstation(false);
-            return;
-        }
         self.run_bg_action(key, true, move |scanner| match key {
             "web" => {
                 scanner.open_vietsage();
@@ -899,33 +724,27 @@ impl StationApp {
                     ))
                 }
             }
-            "account_connect" => match scanner.account_connect_flow() {
-                Ok(url) => {
-                    let _ = open::that(&url);
-                    Some((
-                        StatusTone::Warning,
-                        "Đang mở trình duyệt để đăng nhập VietSage…".to_string(),
-                    ))
-                }
-                Err(e) => Some((
-                    StatusTone::Danger,
-                    format!("Không thể bắt đầu đăng nhập trình duyệt: {e}"),
-                )),
-            },
-            "account_logout" => {
-                let ok = scanner.logout_account_and_disconnect();
-                if ok {
-                    None
-                } else {
-                    Some((
-                        StatusTone::Warning,
-                        "Đã đăng xuất trên máy này. Hệ thống sẽ tự đồng bộ khi có mạng."
+            "pair" => match scanner.device_connect_flow() {
+                Ok(url) => match open::that(&url) {
+                    Ok(()) => None,
+                    Err(_) => Some((
+                        StatusTone::Danger,
+                        "Chưa mở được trình duyệt. Kiểm tra trình duyệt mặc định của Windows rồi thử lại."
                             .to_string(),
-                    ))
-                }
-            }
+                    )),
+                },
+                Err(error) => Some((StatusTone::Danger, error)),
+            },
             "disconnect" => {
-                let (val, _) = scanner.disconnect_workstation();
+                let (val, status) = scanner.disconnect_workstation();
+                if status.is_server_error() {
+                    let message = val
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|message| !message.trim().is_empty())
+                        .unwrap_or("Không thể ngắt kết nối trạm. Vui lòng thử lại.");
+                    return Some((StatusTone::Danger, message.to_owned()));
+                }
                 let pending = val
                     .get("pendingRevocation")
                     .and_then(Value::as_bool)
@@ -942,27 +761,6 @@ impl StationApp {
             }
             _ => None,
         });
-    }
-
-    fn toggle_auto_open(&mut self) {
-        let next = !self.auto_open_enabled;
-        match self.scanner.account_settings.save(&AccountSettings {
-            auto_open_on_foreground: next,
-        }) {
-            Ok(()) => {
-                self.auto_open_enabled = next;
-                self.clear_notice();
-                if let Some(ref tray) = *self.tray.borrow()
-                    && let Some(ref item) = tray.item_auto_open
-                {
-                    item.set_checked(next);
-                }
-                self.sync_tray_menu();
-            }
-            Err(e) => {
-                self.set_notice(StatusTone::Danger, format!("Không thể lưu cài đặt: {e}"));
-            }
-        }
     }
 
     fn toggle_startup(&mut self) {
@@ -990,7 +788,6 @@ impl StationApp {
         self.applied_initial_hide = true;
         self.refresh_scanner_status();
         if let Some(t) = tab
-            && self.account_logged_in
             && ((t == StationTab::Scanner && self.can_use_scanner)
                 || (t == StationTab::Camera && self.can_use_camera))
         {
@@ -1076,30 +873,13 @@ impl StationApp {
                     self.show_window(ctx, Some(StationTab::Scanner));
                 } else if ids.id_tab_camera.as_ref() == Some(&id) {
                     self.show_window(ctx, Some(StationTab::Camera));
-                } else if ids.id_connect.as_ref() == Some(&id)
-                    && self.account_logged_in
-                    && !self.paired
-                    && (self.can_use_scanner || self.can_use_camera)
-                {
-                    self.run_action("connect");
-                } else if ids.id_auto_open.as_ref() == Some(&id) && self.account_logged_in {
-                    self.toggle_auto_open();
-                } else if ids.id_account_connect.as_ref() == Some(&id) && !self.account_logged_in {
-                    self.run_action("account_connect");
-                } else if ids.id_account_logout.as_ref() == Some(&id) && self.account_logged_in {
-                    self.run_action("account_logout");
-                } else if ids.id_check_hn212.as_ref() == Some(&id)
-                    && self.account_logged_in
-                    && self.can_use_scanner
-                {
+                } else if ids.id_check_hn212.as_ref() == Some(&id) && self.can_use_scanner {
                     self.run_action("reader");
                 } else if ids.id_startup.as_ref() == Some(&id) {
                     self.toggle_startup();
-                } else if ids.id_disconnect.as_ref() == Some(&id)
-                    && self.account_logged_in
-                    && self.paired
-                {
-                    self.run_action("disconnect");
+                } else if ids.id_disconnect.as_ref() == Some(&id) && self.paired {
+                    self.show_window(ctx, None);
+                    self.confirm_disconnect = self.paired;
                 } else if ids.id_check_update.as_ref() == Some(&id) && self.update_snapshot.enabled
                 {
                     if self.update_snapshot.phase == UpdatePhase::ReadyToInstall {
@@ -1183,7 +963,7 @@ impl StationApp {
                         status_pill(ui, StatusTone::Warning, "LOCAL DEV");
                     }
 
-                    if self.account_logged_in && self.can_use_scanner && self.can_use_camera {
+                    if self.can_use_scanner && self.can_use_camera {
                         ui.add_space(14.0);
 
                         egui::Frame::none()
@@ -1230,10 +1010,10 @@ impl StationApp {
                                     }
                                 });
                             });
-                    } else if self.account_logged_in && self.can_use_scanner {
+                    } else if self.can_use_scanner {
                         ui.add_space(14.0);
                         header_mode_pill(ui, ButtonIcon::IdCard, "Máy quét CCCD");
-                    } else if self.account_logged_in && self.can_use_camera {
+                    } else if self.can_use_camera {
                         ui.add_space(14.0);
                         let cam_label = if live_cams > 0 {
                             format!("Camera ({live_cams})")
@@ -1245,27 +1025,6 @@ impl StationApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if self.account_logged_in {
-                            let logout_busy = self.busy.contains("account_logout");
-                            if action_button_with_icon(
-                                ui,
-                                "Đăng xuất",
-                                ButtonVariant::GoldSoft,
-                                !logout_busy,
-                                Some(110.0),
-                                32.0,
-                                Some(ButtonIcon::Logout),
-                            )
-                            .clicked()
-                            {
-                                if self.paired {
-                                    self.confirm_logout = true;
-                                } else {
-                                    self.run_action("account_logout");
-                                }
-                            }
-                        }
-
                         if self.update_snapshot.enabled {
                             match self.update_snapshot.phase {
                                 UpdatePhase::ReadyToInstall => {
@@ -1313,55 +1072,6 @@ impl StationApp {
                                 _ => {}
                             }
                         }
-
-                        if self.account_logged_in {
-                            // Show station status pill in Header only when Camera view is paired
-                            // (Scanner tab already displays station status in Row 1, Camera unpaired has connection bar)
-                            if (self.active_tab == StationTab::Camera && self.paired)
-                                || (!self.can_use_scanner && !self.can_use_camera)
-                            {
-                                status_pill(ui, self.station_tone, &self.station_status_label);
-                            }
-
-                            if let Some(ref email) = self.account_email {
-                                let full_identity = match self.account_role_name.as_deref() {
-                                    Some(role) => format!("{email} | {role}"),
-                                    None => email.clone(),
-                                };
-                                let display_text = match self.account_role_name.as_deref() {
-                                    Some(role) => {
-                                        let name = email.split('@').next().unwrap_or(email);
-                                        format!("{name} · {role}")
-                                    }
-                                    None => email.clone(),
-                                };
-                                egui::Frame::none()
-                                    .fill(SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER))
-                                    .rounding(Rounding::same(16.0))
-                                    .inner_margin(Margin::symmetric(10.0, 5.0))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            let (dot_rect, _) = ui.allocate_exact_size(
-                                                Vec2::splat(8.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(
-                                                dot_rect.center(),
-                                                3.5,
-                                                LIVE_DOT,
-                                            );
-                                            ui.add(
-                                                egui::Label::new(rt_regular(&display_text, 13.5, INK))
-                                                    .truncate(),
-                                            );
-                                        });
-                                    })
-                                    .response
-                                    .on_hover_text(full_identity);
-                            }
-                        }
                     });
                 });
             });
@@ -1374,42 +1084,11 @@ impl StationApp {
             );
     }
 
-    fn show_hotel_selector(&mut self, ui: &mut egui::Ui, combo_id: &'static str, width: f32) {
-        if self.hotels.len() <= 1 || self.paired {
-            return;
-        }
-        let selected_name = self
-            .hotels
-            .iter()
-            .find(|h| Some(h.id.as_str()) == self.selected_hotel_id.as_deref())
-            .or_else(|| self.hotels.first())
-            .map_or("Chọn khách sạn", |h| h.name.as_str())
-            .to_string();
-        let mut next_hotel_id: Option<String> = None;
-        let current_id = self.selected_hotel_id.clone().unwrap_or_default();
-        ui.add_enabled_ui(!self.busy.contains("select_hotel") && !self.busy.contains("connect"), |ui| {
-            egui::ComboBox::from_id_salt(combo_id)
-                .width(width)
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    for hotel in &self.hotels {
-                        let is_selected = hotel.id == current_id;
-                        if ui.selectable_label(is_selected, &hotel.name).clicked() && !is_selected {
-                            next_hotel_id = Some(hotel.id.clone());
-                        }
-                    }
-                });
-        });
-        if let Some(hid) = next_hotel_id {
-            self.run_select_hotel(hid);
-        }
-    }
-
-    fn show_login_gate(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn show_connection_gate(&mut self, ui: &mut egui::Ui) {
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
         let card_w = avail_w.clamp(340.0, 450.0);
-        let top_pad = ((avail_h - 380.0) * 0.42).max(20.0);
+        let top_pad = ((avail_h - 160.0) * 0.42).max(20.0);
         let side_pad = ((avail_w - card_w) * 0.5).max(0.0);
 
         egui::ScrollArea::vertical()
@@ -1428,7 +1107,7 @@ impl StationApp {
                             ui.horizontal(|ui| {
                                 section_accent_bar(ui);
                                 ui.add_space(6.0);
-                                ui.label(rt_bold("Đăng nhập VietSage", 20.5, INK));
+                                ui.label(rt_bold(&self.station_status_label, 20.5, INK));
                                 if let Some(ref host) = self.station_host {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(rt_regular(host, 13.5, SUBTLE));
@@ -1438,77 +1117,13 @@ impl StationApp {
 
                             hairline_divider(ui);
 
-                            let busy_login = self.busy.contains("account_login");
-                            let busy_browser = self.busy.contains("account_connect");
-
-                            ui.label(rt_semibold("Email", 15.0, INK));
-                            let email_resp = ui.add_enabled(
-                                !busy_login,
-                                egui::TextEdit::singleline(&mut self.login_email)
-                                    .desired_width(inner_w)
-                                    .margin(Margin::symmetric(10.0, 8.0))
-                                    .hint_text(
-                                        egui::RichText::new("Nhập email tài khoản")
-                                            .color(PLACEHOLDER),
-                                    ),
-                            );
-
-                            ui.label(rt_semibold("Mật khẩu", 15.0, INK));
-                            let mut submitted_via_enter = false;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let toggle_w = 64.0;
-                                let pass_w = (inner_w - toggle_w - 6.0).max(160.0);
-                                let pass_resp = ui.add_enabled(
-                                    !busy_login,
-                                    egui::TextEdit::singleline(&mut self.login_password)
-                                        .password(!self.show_password)
-                                        .desired_width(pass_w)
-                                        .margin(Margin::symmetric(10.0, 8.0))
-                                        .hint_text(
-                                            egui::RichText::new("Nhập mật khẩu")
-                                                .color(PLACEHOLDER),
-                                        ),
-                                );
-                                if pass_resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
-                                    submitted_via_enter = true;
-                                }
-                                let toggle_label = if self.show_password { "Ẩn" } else { "Hiện" };
-                                if action_button(
-                                    ui,
-                                    toggle_label,
-                                    ButtonVariant::Secondary,
-                                    !busy_login,
-                                    Some(toggle_w),
-                                    36.0,
-                                )
-                                .clicked()
-                                {
-                                    self.show_password = !self.show_password;
-                                }
-                            });
-
-                            if email_resp.lost_focus()
-                                && ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                submitted_via_enter = true;
+                            if self.pending_connect {
+                                ui.label(rt_regular(
+                                    "Xác nhận khách sạn trên trang ghép trạm.",
+                                    15.0,
+                                    MUTED,
+                                ));
                             }
-
-                            ui.horizontal(|ui| {
-                                ui.add_enabled(
-                                    !busy_login,
-                                    egui::Checkbox::new(
-                                        &mut self.login_trusted_pc,
-                                        rt_regular(
-                                            "Tin cậy máy này (vào thẳng VietSage không cần đăng nhập lại)",
-                                            13.0,
-                                            MUTED,
-                                        ),
-                                    ),
-                                );
-                            });
 
                             if !self.notice.is_empty()
                                 && notice_banner(ui, self.notice_tone, &self.notice, true)
@@ -1517,46 +1132,38 @@ impl StationApp {
                                 self.scanner.clear_ui_errors();
                             }
 
-                            let can_submit = !busy_login
-                                && !self.login_email.trim().is_empty()
-                                && !self.login_password.is_empty();
-                            let login_label = if busy_login {
-                                "Đang đăng nhập…"
+                            if self.needs_disconnect {
+                                ui.add(
+                                    egui::Label::new(rt_regular(
+                                        "Cần thu hồi quyền của trạm cũ trước khi ghép lại.",
+                                        15.0,
+                                        MUTED,
+                                    ))
+                                    .wrap(),
+                                );
+                                self.show_disconnect_button(ui, inner_w, 40.0);
+                                return;
+                            }
+
+                            let busy = self.busy.contains("pair");
+                            let label = if busy {
+                                "Đang mở trình duyệt…"
+                            } else if self.pending_connect {
+                                "Mở lại trang ghép trạm"
                             } else {
-                                "Đăng nhập"
+                                "Ghép trạm với khách sạn"
                             };
                             if action_button(
                                 ui,
-                                login_label,
+                                label,
                                 ButtonVariant::Primary,
-                                can_submit,
+                                !busy && !self.pending_revocation,
                                 Some(inner_w),
                                 40.0,
                             )
                             .clicked()
-                                || (submitted_via_enter && can_submit)
                             {
-                                self.run_login_with_password();
-                            }
-
-                            hairline_divider(ui);
-
-                            let browser_label = if busy_browser {
-                                "Đang mở trình duyệt…"
-                            } else {
-                                "Hoặc đăng nhập qua trình duyệt"
-                            };
-                            if action_button(
-                                ui,
-                                browser_label,
-                                ButtonVariant::Secondary,
-                                !busy_login && !busy_browser,
-                                Some(inner_w),
-                                38.0,
-                            )
-                            .clicked()
-                            {
-                                self.run_action("account_connect");
+                                self.run_action("pair");
                             }
                         });
                     });
@@ -1584,136 +1191,75 @@ impl StationApp {
                     ui.horizontal(|ui| {
                         section_accent_bar(ui);
                         ui.add_space(6.0);
-                        ui.label(rt_semibold("Chưa kích hoạt tính năng trạm", 19.0, INK));
+                        let title = if self.station_online {
+                            "Chưa bật tính năng trạm"
+                        } else {
+                            &self.station_status_label
+                        };
+                        ui.label(rt_semibold(title, 19.0, INK));
                     });
                     if let Some(ref hotel_name) = self.hotel_name {
                         ui.label(rt_regular(hotel_name, 15.0, MUTED));
                     }
-                    self.show_hotel_selector(ui, "locked_hotel_combo", inner_w);
-                    ui.add(
-                        egui::Label::new(rt_regular(
-                            "Khách sạn hiện tại chưa được bật Máy quét CCCD hoặc Camera trên VietSage.",
-                            15.0,
-                            MUTED,
-                        ))
-                        .wrap(),
-                    );
+                    if self.station_online {
+                        ui.add(
+                            egui::Label::new(rt_regular(
+                                "Bật Máy quét CCCD hoặc Camera cho khách sạn trên VietSage.",
+                                15.0,
+                                MUTED,
+                            ))
+                            .wrap(),
+                        );
+                    }
                     if !self.notice.is_empty()
                         && notice_banner(ui, self.notice_tone, &self.notice, true)
                     {
                         self.clear_notice();
                         self.scanner.clear_ui_errors();
                     }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if action_button(
-                            ui,
-                            "Làm mới quyền",
-                            ButtonVariant::Secondary,
-                            !self.busy.contains("refresh_context"),
-                            Some(156.0),
-                            38.0,
-                        )
-                        .clicked()
-                        {
-                            self.run_refresh_context();
-                        }
-                        if action_button(
-                            ui,
-                            "Đăng xuất",
-                            ButtonVariant::DangerSoft,
-                            !self.busy.contains("account_logout"),
-                            Some(124.0),
-                            38.0,
-                        )
-                        .clicked()
-                        {
-                            self.run_action("account_logout");
-                        }
-                    });
+                    self.show_disconnect_button(ui, 146.0, 38.0);
                 });
             });
         });
     }
 
     fn show_camera_connection_bar(&mut self, ui: &mut egui::Ui) {
-        let can_connect = !self.paired
-            && !self.pending_connect
-            && !self.pending_revocation
-            && !self.busy.contains("connect")
-            && !self.busy.contains("bind_replace");
-        let can_disconnect =
-            self.paired && !self.pending_revocation && !self.busy.contains("disconnect");
-
         card_frame(14.0).show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(rt_semibold("Trạm VietSage", 16.0, INK));
-                    if let Some(ref hname) = self.hotel_name {
-                        ui.label(rt_regular(format!("· {hname}"), 15.0, MUTED));
-                    }
-                    status_pill(ui, self.station_tone, &self.station_status_label);
-                    self.show_hotel_selector(ui, "camera_hotel_combo", 210.0);
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.paired {
-                            if action_button(
-                                ui,
-                                "Ngắt kết nối",
-                                ButtonVariant::DangerSoft,
-                                can_disconnect,
-                                Some(138.0),
-                                34.0,
-                            )
-                            .clicked()
-                            {
-                                self.confirm_disconnect = true;
-                            }
-                        } else if action_button_with_icon(
-                            ui,
-                            "Kết nối trạm",
-                            ButtonVariant::Gold,
-                            can_connect,
-                            Some(154.0),
-                            34.0,
-                            Some(ButtonIcon::ChevronRight),
-                        )
-                        .clicked()
-                        {
-                            self.run_bind_workstation(false);
-                        }
-                    });
-                });
-
-                if let Some((ref msg, ref detail)) = self.workstation_conflict.clone() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let text = match detail {
-                            Some(d) => format!("{msg} ({d})"),
-                            None => msg.clone(),
-                        };
-                        ui.label(rt_regular(text, 14.5, MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if action_button(
-                                ui,
-                                "Thay thế trạm cũ",
-                                ButtonVariant::Danger,
-                                !self.busy.contains("bind_replace"),
-                                Some(168.0),
-                                34.0,
-                            )
-                            .clicked()
-                            {
-                                self.run_bind_workstation(true);
-                            }
-                        });
-                    });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(rt_semibold("Trạm VietSage", 16.0, INK));
+                if let Some(ref name) = self.hotel_name {
+                    ui.add(egui::Label::new(rt_regular(name, 15.0, MUTED)).truncate());
                 }
+                status_pill(ui, self.station_tone, &self.station_status_label);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.show_disconnect_button(ui, 138.0, 34.0);
+                });
             });
         });
         ui.add_space(10.0);
+    }
+
+    fn show_disconnect_button(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
+        let label = if self.needs_disconnect {
+            "Ngắt kết nối trạm cũ"
+        } else {
+            "Ngắt kết nối"
+        };
+        if action_button(
+            ui,
+            label,
+            ButtonVariant::DangerSoft,
+            (self.paired || self.needs_disconnect)
+                && !self.pending_revocation
+                && !self.busy.contains("disconnect"),
+            Some(width),
+            height,
+        )
+        .clicked()
+        {
+            self.confirm_disconnect = true;
+        }
     }
 
     fn show_scanner_tab(&mut self, ui: &mut egui::Ui) {
@@ -1772,14 +1318,6 @@ impl StationApp {
     }
 
     fn show_connection_card(&mut self, ui: &mut egui::Ui, card_w: f32, card_h: f32) -> f32 {
-        let can_connect = !self.paired
-            && !self.pending_connect
-            && !self.pending_revocation
-            && !self.busy.contains("connect")
-            && !self.busy.contains("bind_replace");
-        let can_disconnect =
-            self.paired && !self.pending_revocation && !self.busy.contains("disconnect");
-
         let inner_w = (card_w - 44.0).max(260.0);
         let inner_h = (card_h - 44.0).max(320.0);
         let btn_w = 172.0;
@@ -1808,16 +1346,11 @@ impl StationApp {
                 hairline_divider(ui);
 
                 let header_used = (ui.cursor().top() - card_top).max(36.0);
-                let conflict_reserve = if self.workstation_conflict.is_some() {
-                    94.0
-                } else {
-                    0.0
-                };
-                let rows_total_h = (inner_h - header_used - conflict_reserve).max(204.0);
+                let rows_total_h = (inner_h - header_used).max(204.0);
                 let row_h = ((rows_total_h - 1.0) / 2.0).floor().clamp(104.0, 154.0);
                 let row_info_top_pad = ((row_h - 64.0) * 0.5).max(10.0);
 
-                // Row 1: Trạm VietSage (account-bound directly via desktop token)
+                // Row 1: Trạm VietSage
                 ui.allocate_ui_with_layout(
                     Vec2::new(inner_w, row_h),
                     Layout::left_to_right(Align::Center),
@@ -1838,74 +1371,13 @@ impl StationApp {
                                     }
                                 });
                                 status_pill(ui, self.station_tone, &self.station_status_label);
-                                self.show_hotel_selector(ui, "scanner_hotel_combo", info_w);
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if self.paired {
-                                if action_button(
-                                    ui,
-                                    "Ngắt kết nối",
-                                    ButtonVariant::DangerSoft,
-                                    can_disconnect,
-                                    Some(btn_w),
-                                    40.0,
-                                )
-                                .clicked()
-                                {
-                                    self.confirm_disconnect = true;
-                                }
-                            } else if action_button_with_icon(
-                                ui,
-                                "Kết nối trạm",
-                                ButtonVariant::Gold,
-                               can_connect,
-                                Some(btn_w),
-                                40.0,
-                                Some(ButtonIcon::ChevronRight),
-                            )
-                            .clicked()
-                            {
-                                self.run_bind_workstation(false);
-                            }
+                            self.show_disconnect_button(ui, btn_w, 40.0);
                         });
                     },
                 );
-
-                if let Some((ref msg, ref detail)) = self.workstation_conflict.clone() {
-                    ui.add_space(6.0);
-                    egui::Frame::none()
-                        .fill(AMBER_SOFT)
-                        .stroke(Stroke::new(1.0_f32, AMBER_BORDER))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(Margin::symmetric(12.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.set_width((inner_w - 24.0).max(200.0));
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                let summary = match detail {
-                                    Some(d) => format!("{msg} {d}."),
-                                    None => msg.clone(),
-                                };
-                                ui.add(
-                                    egui::Label::new(rt_regular(summary, 14.5, INK)).wrap(),
-                                );
-                                if action_button(
-                                    ui,
-                                    "Thay thế trạm cũ & kết nối máy này",
-                                    ButtonVariant::Danger,
-                                    !self.busy.contains("bind_replace"),
-                                    Some(292.0),
-                                    36.0,
-                                )
-                                .clicked()
-                                {
-                                    self.run_bind_workstation(true);
-                                }
-                            });
-                        });
-                    ui.add_space(6.0);
-                }
 
                 hairline_divider(ui);
 
@@ -1958,15 +1430,10 @@ impl StationApp {
                 ui.horizontal(|ui| {
                     ui.label(rt_semibold("Truy cập VietSage", 18.5, INK));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let open_variant = if self.paired {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        };
                         if action_button(
                             ui,
                             "Mở VietSage",
-                            open_variant,
+                            ButtonVariant::Primary,
                             !self.busy.contains("web"),
                             Some(148.0),
                             38.0,
@@ -1978,19 +1445,10 @@ impl StationApp {
                     });
                 });
 
-                ui.add_space(12.0);
-                hairline_divider(ui);
-                ui.add_space(12.0);
-
-                // Toggle rows
-                ui.horizontal(|ui| {
-                    ui.label(rt_regular("Tự mở VietSage khi vào ca", 15.5, MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_switch(ui, self.auto_open_enabled, true).clicked() {
-                            self.toggle_auto_open();
-                        }
-                    });
-                });
+                if !self.hide_startup_toggle || self.update_snapshot.enabled {
+                    ui.add_space(12.0);
+                    hairline_divider(ui);
+                }
 
                 if !self.hide_startup_toggle {
                     ui.add_space(10.0);
@@ -2329,11 +1787,16 @@ impl StationApp {
         if !self.confirm_disconnect {
             return;
         }
+        let message = if self.needs_disconnect {
+            "VietSage sẽ thu hồi quyền của trạm cũ. Sau đó có thể ghép lại máy này."
+        } else {
+            "Trạm này sẽ dừng nhận lệnh và đồng bộ với VietSage."
+        };
         match confirm_modal(
             ctx,
             "disconnect",
             "Ngắt kết nối trạm",
-            "Trạm này sẽ dừng nhận lệnh quét từ VietSage.",
+            message,
             "Ngắt kết nối",
             ButtonVariant::Danger,
             136.0,
@@ -2344,30 +1807,6 @@ impl StationApp {
             }
             Some(false) => {
                 self.confirm_disconnect = false;
-            }
-            None => {}
-        }
-    }
-
-    fn show_logout_modal(&mut self, ctx: &egui::Context) {
-        if !self.confirm_logout {
-            return;
-        }
-        match confirm_modal(
-            ctx,
-            "logout",
-            "Đăng xuất tài khoản",
-            "Đăng xuất sẽ ngắt kết nối trạm này và dừng nhận lệnh từ VietSage.",
-            "Đăng xuất",
-            ButtonVariant::Danger,
-            124.0,
-        ) {
-            Some(true) => {
-                self.confirm_logout = false;
-                self.run_action("account_logout");
-            }
-            Some(false) => {
-                self.confirm_logout = false;
             }
             None => {}
         }
@@ -2414,7 +1853,7 @@ impl StationApp {
 
     fn show_toast_alert(&mut self, ctx: &egui::Context) {
         if self.notice.is_empty()
-            || !self.account_logged_in
+            || !self.paired
             || (!self.can_use_scanner && !self.can_use_camera)
         {
             return;
@@ -2473,20 +1912,15 @@ impl eframe::App for StationApp {
                     .inner_margin(Margin::symmetric(16.0, 14.0)),
             )
             .show(ctx, |ui| {
-                if !self.account_logged_in {
-                    self.show_login_gate(ctx, ui);
+                if !self.paired {
+                    self.show_connection_gate(ui);
                 } else if !self.can_use_scanner && !self.can_use_camera {
                     self.show_no_features_panel(ui);
-                } else if !self.can_use_scanner && self.can_use_camera {
-                    self.show_camera_connection_bar(ui);
-                    self.camera_panel().show(ctx, ui);
                 } else {
                     match self.active_tab {
                         StationTab::Scanner => self.show_scanner_tab(ui),
                         StationTab::Camera => {
-                            if !self.paired {
-                                self.show_camera_connection_bar(ui);
-                            }
+                            self.show_camera_connection_bar(ui);
                             self.camera_panel().show(ctx, ui);
                         }
                     }
@@ -2495,7 +1929,6 @@ impl eframe::App for StationApp {
 
         self.show_toast_alert(ctx);
         self.show_disconnect_modal(ctx);
-        self.show_logout_modal(ctx);
         self.show_update_modal(ctx);
 
         // Repaint cadence: ~30 FPS while camera streaming, ~8 FPS otherwise for snappy tray events
@@ -2543,19 +1976,18 @@ fn paint_card_field_sized(
 struct TrayMenuBuild {
     menu: Menu,
     ids: TrayMenuIds,
-    item_auto_open: Option<CheckMenuItem>,
     item_startup: Option<CheckMenuItem>,
 }
 
 fn tray_tooltip(state: TrayMenuState) -> &'static str {
-    if !state.logged_in {
-        return "VietSage · Trạm lễ tân (Chưa đăng nhập)";
+    if !state.paired {
+        return "VietSage · Trạm lễ tân (Chưa kết nối)";
     }
     match (state.can_scanner, state.can_camera) {
         (true, true) => "VietSage · Trạm lễ tân (CCCD + Camera)",
         (true, false) => "VietSage · Trạm lễ tân (Máy quét CCCD)",
         (false, true) => "VietSage · Trạm lễ tân (Camera)",
-        (false, false) => "VietSage · Trạm lễ tân (Chưa bật tính năng)",
+        (false, false) => "VietSage · Trạm lễ tân (Đã ghép trạm)",
     }
 }
 
@@ -2575,18 +2007,13 @@ fn build_tray_menu(state: TrayMenuState) -> TrayMenuBuild {
 
     let mut id_tab_scanner = None;
     let mut id_tab_camera = None;
-    let mut id_connect = None;
-    let mut id_auto_open = None;
-    let mut item_auto_open_out = None;
-    let mut id_account_connect = None;
-    let mut id_account_logout = None;
     let mut id_check_hn212 = None;
     let mut id_startup = None;
     let mut item_startup_out = None;
     let mut id_disconnect = None;
     let mut id_check_update = None;
 
-    if state.logged_in {
+    if state.paired {
         if state.can_scanner {
             let item = MenuItem::new("Tab Máy quét CCCD", true, None);
             id_tab_scanner = Some(item.id().clone());
@@ -2599,32 +2026,15 @@ fn build_tray_menu(state: TrayMenuState) -> TrayMenuBuild {
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
 
-        if state.can_scanner || state.can_camera {
-            if state.paired {
-                let item = MenuItem::new("Hủy ghép nối trạm", true, None);
-                id_disconnect = Some(item.id().clone());
-                let _ = menu.append(&item);
-            } else {
-                let item = MenuItem::new("Kết nối trạm VietSage", true, None);
-                id_connect = Some(item.id().clone());
-                let _ = menu.append(&item);
-            }
-        }
-
-        let auto_item = CheckMenuItem::new("Tự mở VietSage khi vào ca", true, state.auto_open, None);
-        id_auto_open = Some(auto_item.id().clone());
-        let _ = menu.append(&auto_item);
-        item_auto_open_out = Some(auto_item);
+        let item = MenuItem::new("Ngắt kết nối trạm", true, None);
+        id_disconnect = Some(item.id().clone());
+        let _ = menu.append(&item);
 
         if state.can_scanner {
             let item = MenuItem::new("Kiểm tra kết nối HN-212", true, None);
             id_check_hn212 = Some(item.id().clone());
             let _ = menu.append(&item);
         }
-    } else {
-        let item = MenuItem::new("Đăng nhập qua trình duyệt", true, None);
-        id_account_connect = Some(item.id().clone());
-        let _ = menu.append(&item);
     }
 
     if !state.hide_startup {
@@ -2646,12 +2056,7 @@ fn build_tray_menu(state: TrayMenuState) -> TrayMenuBuild {
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
-    if state.logged_in {
-        let logout_item = MenuItem::new("Đăng xuất tài khoản VietSage", true, None);
-        id_account_logout = Some(logout_item.id().clone());
-        let _ = menu.append(&logout_item);
-    }
-    let exit_label = if state.logged_in && state.can_camera {
+    let exit_label = if state.can_camera {
         "Thoát (Dừng camera & giữ ghép nối)"
     } else {
         "Thoát"
@@ -2666,33 +2071,25 @@ fn build_tray_menu(state: TrayMenuState) -> TrayMenuBuild {
             id_open,
             id_tab_scanner,
             id_tab_camera,
-            id_connect,
-            id_auto_open,
-            id_account_connect,
-            id_account_logout,
             id_check_hn212,
             id_startup,
             id_disconnect,
             id_check_update,
             id_exit,
         },
-        item_auto_open: item_auto_open_out,
         item_startup: item_startup_out,
     }
 }
 
 fn create_tray(
-    auto_open: bool,
     startup: bool,
     hide_startup: bool,
     updater_enabled: bool,
 ) -> Result<TrayHandles, String> {
     let state = TrayMenuState {
-        logged_in: false,
         can_scanner: false,
         can_camera: false,
         paired: false,
-        auto_open,
         startup,
         hide_startup,
         updater_enabled,
@@ -2713,7 +2110,6 @@ fn create_tray(
         tray,
         state,
         ids: built.ids,
-        item_auto_open: built.item_auto_open,
         item_startup: built.item_startup,
     })
 }

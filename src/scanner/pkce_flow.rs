@@ -265,9 +265,9 @@ fn render_success_html(workspace_url: Option<&str>) -> String {
     };
 
     render_status_html(
-        "VietSage Scanner · Đã nhận xác nhận",
+        "VietSage Trạm lễ tân · Đã nhận xác nhận",
         "Đã nhận xác nhận",
-        "Quay lại VietSage Scanner để xem trạng thái kết nối.",
+        "Kiểm tra kết quả ghép trạm trong ứng dụng VietSage Trạm lễ tân.",
         false,
         &meta_refresh,
         &redirect_block,
@@ -638,8 +638,4 @@ fn build_flow(base_url: &str, route: &str, callback_path: &str) -> Result<Connec
 
 pub fn build_device_connect_flow(base_url: &str) -> Result<ConnectFlow, String> {
     build_flow(base_url, "/scanner/connect", "/vietsage-scanner/connect")
-}
-
-pub fn build_account_connect_flow(base_url: &str) -> Result<ConnectFlow, String> {
-    build_flow(base_url, "/scanner/account", "/vietsage-scanner/account")
 }

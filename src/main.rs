@@ -208,11 +208,6 @@ fn main() {
         });
     });
 
-    if !is_silent {
-        let scanner_fg = Arc::clone(&scanner);
-        thread::spawn(move || scanner_fg.open_foreground());
-    }
-
     let camera_settings_path = app_root_dir().join("camera_settings.json");
     let window_title = if is_local_dev_mode() {
         "VietSage · Trạm lễ tân [LOCAL DEV]"

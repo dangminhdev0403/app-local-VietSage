@@ -17,7 +17,6 @@ src/
     hn212_client.rs              WebSocket client localhost-only (giới hạn frame 1 MiB, ping/pong)
     pkce_flow.rs                 PKCE S256 & callback server tạm trên 127.0.0.1:0
     workstation_client.rs        Xác thực trạm DPAPI, polling lệnh & đẩy sự kiện nhận diện / camera outbox
-    account_client.rs            Xác thực tài khoản PKCE, refresh idempotent & allowlist web-ticket HTTPS
     local_secrets.rs             Mã hóa Windows DPAPI (CryptProtectData / CryptUnprotectData)
     local_storage.rs             Thư mục %APPDATA%\VietSage\Scanner, ghi nguyên tử & migration 1 lần
     face_device_settings.rs      Cấu hình thiết bị SenseFace & khóa giao tiếp DPAPI
@@ -66,7 +65,8 @@ cargo build --release
 .\run-dev.ps1 -BaseUrl http://localhost:3000
 ```
 
-- Dữ liệu ghép nối trạm, tài khoản (DPAPI) và hàng đợi sự kiện camera (`camera_outbox.db`) lưu tại `%APPDATA%\VietSage\Scanner` (hoặc `VIETSAGE_RUNTIME_DIR`).
+- Trên app, chọn **Ghép trạm với khách sạn**, rồi chọn khách sạn trên web VietSage. Trạm dùng quyền của thiết bị và tự kết nối lại sau khi khởi động.
+- Thông tin xác thực của trạm (DPAPI) và hàng đợi sự kiện Camera (`camera_outbox.db`) lưu tại `%APPDATA%\VietSage\Scanner` (hoặc `VIETSAGE_RUNTIME_DIR`).
 - Cấu hình camera lưu tại `camera_settings.json`.
 - Để đếm lượt xuất hiện, chọn nguồn **RTSP**, nhập URL của camera hoặc đầu ghi, thử kết nối, lưu rồi bấm **Bắt đầu**. PC chạy trạm cần truy cập được địa chỉ RTSP. Hồ sơ dùng nguồn chụp cửa sổ cũ cần nhập URL RTSP và khoanh lại vùng đếm sau khi đổi nguồn.
 - Cần có `ffmpeg.exe` và `ffprobe.exe` trong `PATH` để chạy luồng camera RTSP / Video mẫu / Phone.

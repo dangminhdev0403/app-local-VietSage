@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,9 +35,6 @@ use vietsage_station::camera::relay::{register_stream, stream_name};
 use vietsage_station::camera::runtime::{AppearanceCounter, PhonePresenceCounter};
 use vietsage_station::camera::tracker::PersonTracker;
 use vietsage_station::camera::worker::clothing_signatures_rgb;
-use vietsage_station::scanner::account_client::{
-    AccountClient, AccountCredentialStore, AccountSettings, AccountSettingsStore,
-};
 use vietsage_station::scanner::face_device_settings::FaceDeviceSettingsStore;
 use vietsage_station::scanner::headless_scanner::{
     ActiveCommand, HeadlessScannerEngine, ScanSubmitter,
@@ -330,51 +327,8 @@ fn test_headless_scanner_exact_once_and_multi_guest_guard() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Account Client Strict Web-Ticket Validation & Face Device Settings
+// 4. Face Device Settings
 // ---------------------------------------------------------------------------
-
-#[test]
-fn test_account_web_ticket_allowlist_and_settings() {
-    let tmp = TempDir::new().unwrap();
-    let cred_store = Arc::new(AccountCredentialStore::new(
-        tmp.path().join("account.dpapi"),
-        Some(Arc::new(MockDpapiAdapter)),
-    ));
-    let settings_store = Arc::new(AccountSettingsStore::new(tmp.path().join("account.json")));
-    let client = AccountClient::new(
-        "https://vietsage.com",
-        cred_store,
-        Some(settings_store.clone()),
-    );
-
-    assert!(client
-        .validate_web_ticket_url("https://vietsage.com/scanner/account/restore#ticket=abcDEF1234567890_-")
-        .is_ok());
-    assert!(client
-        .validate_web_ticket_url("http://vietsage.com/scanner/account/restore#ticket=abcDEF1234567890")
-        .is_err());
-    assert!(client
-        .validate_web_ticket_url("https://evil.vietsage.com/scanner/account/restore#ticket=abcDEF1234567890")
-        .is_err());
-    assert!(client
-        .validate_web_ticket_url("https://user:pass@vietsage.com/scanner/account/restore#ticket=abcDEF1234567890")
-        .is_err());
-    assert!(client
-        .validate_web_ticket_url("https://vietsage.com:8443/scanner/account/restore#ticket=abcDEF1234567890")
-        .is_err());
-    assert!(client
-        .validate_web_ticket_url("https://vietsage.com/scanner/account/restore#ticket=short")
-        .is_err());
-
-    assert!(!client.should_auto_open_on_foreground(false));
-    settings_store
-        .save(&AccountSettings {
-            auto_open_on_foreground: true,
-        })
-        .unwrap();
-    assert!(client.should_auto_open_on_foreground(false));
-    assert!(!client.should_auto_open_on_foreground(true));
-}
 
 #[test]
 fn test_face_device_settings_dpapi() {
@@ -620,22 +574,6 @@ async fn test_receiver_server_loopback_security_and_endpoints() {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
-    // Account settings PUT & GET
-    let put_acc = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/account/settings")
-                .header("Host", "127.0.0.1:8765")
-                .body(Body::from(r#"{"autoOpenOnForeground":true}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(put_acc.status(), StatusCode::OK);
-    assert!(runtime.account_settings.load().auto_open_on_foreground);
-
     // Validate base URL rules
     assert!(WorkstationSettingsStore::validate_base_url("https://vietsage.com").is_ok());
     assert!(WorkstationSettingsStore::validate_base_url("http://vietsage.com").is_err());
@@ -659,42 +597,8 @@ async fn test_receiver_server_loopback_security_and_endpoints() {
     );
     assert!(WorkstationSettingsStore::validate_base_url_with_dev("http://vietsage.com", true).is_err());
 
-    // Local dev web-ticket validation for Portless HTTPS and localhost HTTP
-    let portless_client = AccountClient::new(
-        "https://vietsage.localhost",
-        Arc::new(AccountCredentialStore::new(
-            tmp.path().join("acc_portless.dpapi"),
-            Some(Arc::new(MockDpapiAdapter)),
-        )),
-        None,
-    );
-    assert!(portless_client
-        .validate_web_ticket_url_with_dev(
-            "https://vietsage.localhost/scanner/account/restore#ticket=abcDEF1234567890_-",
-            true
-        )
-        .is_ok());
-
-    let http_local_client = AccountClient::new(
-        "http://localhost:3000",
-        Arc::new(AccountCredentialStore::new(
-            tmp.path().join("acc_http_local.dpapi"),
-            Some(Arc::new(MockDpapiAdapter)),
-        )),
-        None,
-    );
-    assert!(http_local_client
-        .validate_web_ticket_url_with_dev(
-            "http://localhost:3000/scanner/account/restore#ticket=abcDEF1234567890_-",
-            true
-        )
-        .is_ok());
-    assert!(http_local_client
-        .validate_web_ticket_url_with_dev(
-            "http://localhost:3000/scanner/account/restore#ticket=abcDEF1234567890_-",
-            false
-        )
-        .is_err());
+    assert!(WorkstationSettingsStore::validate_base_url_with_dev("http://localhost:3000", false).is_err());
+    assert!(WorkstationSettingsStore::validate_base_url_with_dev("https://user:pass@vietsage.localhost", true).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,7 +935,7 @@ fn test_camera_appearance_deduplication_across_multi_minute_interval() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Auth-Gate, Equal Tenant/Frontdesk Binding & Dynamic Feature Entitlements
+// 5. Workstation Pairing, Authorization & Dynamic Feature Entitlements
 // ---------------------------------------------------------------------------
 
 fn test_must<T, E: std::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
@@ -1120,28 +1024,48 @@ where
     (format!("http://127.0.0.1:{port}"), hits)
 }
 
-#[tokio::test]
-async fn test_auth_gate_blocks_unauthenticated_workstation_and_endpoints() {
-    let dir = test_must(TempDir::new(), "tempdir");
-    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+fn wait_for_workstation(description: &str, predicate: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !predicate() {
+        assert!(Instant::now() < deadline, "Timed out waiting for {description}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
 
-    // Simulate stale pre-upgrade anonymous workstation.dpapi (no accountUserId)
-    let ws_store = WorkstationCredentialStore::new(dir.path().join("workstation.dpapi"), Some(Arc::clone(&adapter)));
+fn complete_device_pairing(rt: &Arc<ScannerRuntime>, code: &str) -> String {
+    let url = test_must(rt.device_connect_flow(), "start workstation pairing");
+    let url = test_must(url::Url::parse(&url), "parse workstation pairing URL");
+    assert_eq!(url.path(), "/scanner/connect");
+    let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let port = test_must(params["port"].parse::<u16>(), "parse callback port");
+    let mut socket = test_must(TcpStream::connect(("127.0.0.1", port)), "connect callback");
     test_must(
-        ws_store.save_token(
-            "legacy-anon-tok",
-            Some("hotel-1".to_string()),
-            Some("ws-1".to_string()),
-            Some("http://127.0.0.1:3000".to_string()),
-        ),
-        "save legacy anon workstation",
+        socket.set_read_timeout(Some(Duration::from_secs(5))),
+        "set callback read timeout",
     );
+    let request = format!(
+        "GET /vietsage-scanner/connect?code={code}&state={} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+        params["state"],
+    );
+    test_must(socket.write_all(request.as_bytes()), "send browser callback");
+    let mut response = String::new();
+    test_must(socket.read_to_string(&mut response), "read browser callback response");
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
 
+    wait_for_workstation("device pairing to finish", || {
+        rt.workstation_settings_json()["connectionPending"] == false
+    });
+    params["challenge"].clone()
+}
+
+#[tokio::test]
+async fn test_unpaired_station_disables_features_and_removes_account_endpoints() {
+    let dir = test_must(TempDir::new(), "tempdir");
     let rt = test_must(
         ScannerRuntime::new_for_test_origin(
             dir.path().to_path_buf(),
             8765,
-            Some(adapter),
+            Some(Arc::new(MockDpapiAdapter)),
             "http://127.0.0.1:3000",
         ),
         "scanner runtime",
@@ -1149,21 +1073,23 @@ async fn test_auth_gate_blocks_unauthenticated_workstation_and_endpoints() {
     assert_eq!(rt.effective_features(), (false, false));
     assert!(!rt.headless_engine.is_enabled());
 
-    let state_json = rt.workstation_settings_json();
-    assert_eq!(state_json.get("paired"), Some(&Value::Bool(false)));
-    assert_eq!(state_json.get("accountLoggedIn"), Some(&Value::Bool(false)));
-    assert_eq!(state_json.get("canUseScanner"), Some(&Value::Bool(false)));
-    assert_eq!(state_json.get("canUseCamera"), Some(&Value::Bool(false)));
-    assert_eq!(state_json.get("headlessActive"), Some(&Value::Bool(false)));
+    let state = rt.workstation_settings_json();
+    assert_eq!(state["paired"], false);
+    assert_eq!(state["canUseScanner"], false);
+    assert_eq!(state["canUseCamera"], false);
+    assert_eq!(state["headlessActive"], false);
 
     let app = rt.router();
-    for (method, path, payload) in [
-        ("POST", "/api/workstation/connect-flow", ""),
-        ("POST", "/api/workstation/pair", r#"{"baseUrl":"http://127.0.0.1:3000","code":"123456"}"#),
-        ("POST", "/api/workstation/bind", r#"{"hotelId":"hotel-1"}"#),
-        ("GET", "/api/account/context", ""),
+    for (method, path) in [
+        ("POST", "/api/account/login"),
+        ("POST", "/api/account/connect-flow"),
+        ("POST", "/api/account/logout"),
+        ("GET", "/api/account/context"),
+        ("GET", "/api/account/settings"),
+        ("POST", "/api/workstation/bind"),
+        ("POST", "/api/workstation/pair"),
     ] {
-        let req = test_must(
+        let request = test_must(
             Request::builder()
                 .method(method)
                 .uri(path)
@@ -1171,96 +1097,242 @@ async fn test_auth_gate_blocks_unauthenticated_workstation_and_endpoints() {
                 .header("origin", "http://127.0.0.1:8765")
                 .header("sec-fetch-site", "same-origin")
                 .header("content-type", "application/json")
-                .body(Body::from(payload.to_string())),
-            "build loopback request",
+                .body(Body::from("{}")),
+            "build retired endpoint request",
         );
-        let resp = test_must(app.clone().oneshot(req).await, "oneshot");
-        assert_eq!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED,
-            "{method} {path} must reject unauthenticated desktop with 401"
-        );
+        let response = test_must(app.clone().oneshot(request).await, "send retired endpoint request");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
     }
 }
 
 #[test]
-fn test_direct_account_login_bind_conflict_replace_and_entitlements() {
-    let dir = test_must(TempDir::new(), "tempdir");
-    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
+fn test_device_pairing_persists_across_restart_and_refreshes_permissions() {
+    const SCANNER: &str = "frontdesk.hn2n_cccd_scanner";
+    const CAMERA: &str = "frontdesk.camera_integration";
 
-    let (base_url, _hits) = spawn_mock_vietsage_server(|method, path, body| {
-        match (method, path) {
-            ("POST", "/api/auth/scanner/account/login") => (
-                200,
-                json!({
-                    "accessToken": "acc-frontdesk-1",
-                    "refreshToken": "ref-frontdesk-1",
-                    "accessTokenExpiresAt": 4_102_444_800_000.0,
-                    "email": "letan@hotel.vn",
-                    "userId": "user-fd-1",
-                    "sessionId": "sess-fd-1",
-                    "fullName": "Lễ tân ca sáng",
-                    "roleCode": "HOTEL_FRONTDESK",
-                    "roleName": "Lễ tân",
-                    "trustedWebHandoff": false,
-                    "hotels": [
-                        {
-                            "id": "hotel-cam-only",
-                            "name": "Khách sạn Camera",
-                            "enabledFeatures": ["frontdesk.camera_integration"],
-                            "canUseScanner": false,
-                            "canUseCamera": true,
-                            "bound": false,
-                            "online": false,
-                            "boundByCurrentSession": false
-                        },
-                        {
-                            "id": "hotel-both",
-                            "name": "Khách sạn Đầy Đủ",
-                            "enabledFeatures": [
-                                "frontdesk.hn2n_cccd_scanner",
-                                "frontdesk.camera_integration"
-                            ],
-                            "canUseScanner": true,
-                            "canUseCamera": true,
-                            "bound": false,
-                            "online": false,
-                            "boundByCurrentSession": false
-                        }
-                    ]
-                })
-                .to_string(),
-            ),
-            ("POST", "/api/auth/scanner/account/workstation/bind") => {
-                let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-                let replace = parsed.get("replaceExisting") == Some(&Value::Bool(true));
-                if !replace {
-                    (
-                        409,
-                        json!({
-                            "error": "WORKSTATION_ALREADY_CONNECTED",
-                            "message": "Khách sạn đã có trạm hoạt động.",
-                            "boundByEmail": "tenant@vietsage.vn",
-                            "boundByRoleName": "Chủ sở hữu"
-                        })
-                        .to_string(),
-                    )
-                } else {
-                    (
-                        201,
-                        json!({
-                            "token": "ws-token-fd-1",
-                            "hotelId": "hotel-both",
-                            "hotelName": "Khách sạn Đầy Đủ",
-                            "workstationId": "ws-fd-1",
-                            "enabledFeatures": [
-                                "frontdesk.hn2n_cccd_scanner",
-                                "frontdesk.camera_integration"
-                            ]
-                        })
-                        .to_string(),
-                    )
+    let dir = test_must(TempDir::new(), "tempdir");
+    let poll_mode = Arc::new(AtomicUsize::new(0));
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let exchanges = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let (base_url, _) = spawn_mock_vietsage_server({
+        let poll_mode = Arc::clone(&poll_mode);
+        let poll_count = Arc::clone(&poll_count);
+        let exchanges = Arc::clone(&exchanges);
+        move |method, path, body| match (method, path) {
+            ("POST", "/api/biometric-workstations/enroll") => {
+                let payload: Value = test_must(serde_json::from_str(body), "parse enrollment");
+                let code = payload["code"].as_str().expect("pairing code");
+                let verifier = payload["verifier"].as_str().expect("PKCE verifier");
+                let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                exchanges.lock().unwrap().push((code.to_string(), challenge));
+                if code == "conflicting-station-code" {
+                    return (409, json!({ "error": "WORKSTATION_ALREADY_CONNECTED" }).to_string());
                 }
+                (
+                    201,
+                    json!({
+                        "token": "station-token",
+                        "hotelId": "hotel-a",
+                        "workstationId": "station-a",
+                    })
+                    .to_string(),
+                )
+            }
+            ("GET", "/api/biometric-workstations/commands") => {
+                poll_count.fetch_add(1, Ordering::SeqCst);
+                let features = match poll_mode.load(Ordering::SeqCst) {
+                    0 | 3 => vec![],
+                    1 => vec![SCANNER, CAMERA],
+                    2 => vec![SCANNER],
+                    _ => return (401, json!({ "error": "UNAUTHORIZED" }).to_string()),
+                };
+                (200, json!({ "command": null, "enabledFeatures": features }).to_string())
+            }
+            _ => (404, json!({ "error": "Not found" }).to_string()),
+        }
+    });
+    let open_runtime = || {
+        test_must(
+            ScannerRuntime::new_for_test_origin(
+                dir.path().to_path_buf(),
+                8765,
+                Some(Arc::new(MockDpapiAdapter)),
+                &base_url,
+            ),
+            "scanner runtime",
+        )
+    };
+
+    let rt = open_runtime();
+    assert_eq!(rt.effective_features(), (false, false));
+    let conflict_challenge = complete_device_pairing(&rt, "conflicting-station-code");
+    let status = rt.workstation_settings_json();
+    assert_eq!(status["paired"], false);
+    assert!(status["connectionError"].is_string());
+    assert!(rt.workstation_store().load_enrollment().is_none());
+
+    for hotel in ["hotel-a", "hotel-other"] {
+        test_must(
+            rt.camera_outbox
+                .enqueue_for_hotel(hotel, "cam-1", 1, Utc::now(), None, None),
+            "enqueue hotel event before pairing",
+        );
+    }
+    let challenge = complete_device_pairing(&rt, "authorized-station-code");
+    assert_eq!(
+        *exchanges.lock().unwrap(),
+        [
+            ("conflicting-station-code".to_string(), conflict_challenge),
+            ("authorized-station-code".to_string(), challenge),
+        ]
+    );
+    let status = rt.workstation_settings_json();
+    assert_eq!(status["paired"], true, "{status}");
+    assert!(status["connectionError"].is_null(), "{status}");
+    assert_eq!(status["hotelId"], "hotel-a");
+    assert_eq!(status["workstationId"], "station-a");
+    assert_eq!(rt.workstation_store().load().as_deref(), Some("station-token"));
+    assert_eq!(rt.effective_features(), (false, false));
+    assert_eq!(
+        test_must(rt.camera_outbox.pending_count(), "other hotels cleared"),
+        1
+    );
+
+    poll_mode.store(1, Ordering::SeqCst);
+    wait_for_workstation("the authenticated poll to enable Scanner and Camera", || {
+        rt.effective_features() == (true, true)
+    });
+    assert!(rt.device_connect_flow().is_err());
+    rt.stop();
+    drop(rt);
+
+    let rt = open_runtime();
+    assert_eq!(rt.effective_features(), (false, false));
+    let previous_polls = poll_count.load(Ordering::SeqCst);
+    rt.sync_runtime_with_entitlements();
+    wait_for_workstation("the restarted station to validate its stored token", || {
+        poll_count.load(Ordering::SeqCst) > previous_polls
+            && rt.effective_features() == (true, true)
+    });
+    assert_eq!(rt.workstation_settings_json()["hotelId"], "hotel-a");
+    assert_eq!(exchanges.lock().unwrap().len(), 2);
+
+    poll_mode.store(2, Ordering::SeqCst);
+    wait_for_workstation("camera entitlement to be revoked", || {
+        rt.effective_features() == (true, false)
+            && rt.camera_outbox.pending_count().is_ok_and(|count| count == 0)
+    });
+    assert!(rt.headless_engine.is_enabled());
+
+    poll_mode.store(3, Ordering::SeqCst);
+    wait_for_workstation("scanner entitlement to be revoked", || {
+        rt.effective_features() == (false, false) && !rt.headless_engine.is_enabled()
+    });
+
+    poll_mode.store(4, Ordering::SeqCst);
+    wait_for_workstation("rejected credentials to be removed", || {
+        rt.workstation_store().load_enrollment().is_none()
+    });
+    assert_eq!(rt.workstation_settings_json()["paired"], false);
+    assert_eq!(rt.effective_features(), (false, false));
+    assert!(!rt.headless_engine.is_enabled());
+    rt.stop();
+}
+
+#[test]
+fn test_legacy_enrollments_require_explicit_disconnect() {
+    let dir = test_must(TempDir::new(), "tempdir");
+    let (base_url, hits) = spawn_mock_vietsage_server(|method, path, _| match (method, path) {
+        ("DELETE", "/api/biometric-workstations/current") => {
+            (200, json!({ "success": true }).to_string())
+        }
+        _ => (404, json!({ "error": "Not found" }).to_string()),
+    });
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(Arc::new(MockDpapiAdapter)),
+            &base_url,
+        ),
+        "scanner runtime",
+    );
+    test_must(
+        rt.workstation_store()
+            .save_token("legacy-token", None, None, Some(base_url.clone())),
+        "seed incomplete legacy token",
+    );
+    rt.sync_runtime_with_entitlements();
+
+    let state = rt.workstation_settings_json();
+    assert_eq!(state["paired"], false);
+    assert_eq!(state["needsDisconnect"], true);
+    assert_eq!(rt.effective_features(), (false, false));
+    assert!(rt.device_connect_flow().is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let (body, status) = rt.disconnect_workstation();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(rt.workstation_store().load_enrollment().is_none());
+    assert_eq!(rt.workstation_settings_json()["needsDisconnect"], false);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    rt.stop();
+    vietsage_station::scanner::local_storage::clear_disconnect_marker(dir.path());
+    let rt = test_must(
+        ScannerRuntime::new_for_test_origin(
+            dir.path().to_path_buf(),
+            8765,
+            Some(Arc::new(MockDpapiAdapter)),
+            &base_url,
+        ),
+        "reopen scanner runtime",
+    );
+    let account_bound = vietsage_station::scanner::workstation_client::WorkstationEnrollment {
+        token: Some("account-bound-token".to_string()),
+        hotel_id: Some("hotel-1".to_string()),
+        workstation_id: Some("workstation-1".to_string()),
+        base_url: Some(base_url),
+        account_user_id: Some("former-user".to_string()),
+        auth_session_id: Some("former-session".to_string()),
+        ..Default::default()
+    };
+    test_must(rt.workstation_store().save_enrollment(&account_bound), "seed account-bound station");
+    rt.sync_runtime_with_entitlements();
+    assert_eq!(rt.workstation_settings_json()["paired"], false);
+    assert_eq!(rt.workstation_settings_json()["needsDisconnect"], true);
+    assert_eq!(rt.effective_features(), (false, false));
+    assert!(rt.device_connect_flow().is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    rt.stop();
+}
+
+#[test]
+fn test_station_disconnect_clears_credentials_queues_and_disables_features() {
+    struct ToggleProtection(AtomicBool);
+
+    impl DpapiAdapter for ToggleProtection {
+        fn protect(&self, plaintext: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(SecretStoreError("test protection failure".to_string()));
+            }
+            MockDpapiAdapter.protect(plaintext)
+        }
+
+        fn unprotect(&self, blob: &[u8]) -> Result<Vec<u8>, SecretStoreError> {
+            MockDpapiAdapter.unprotect(blob)
+        }
+    }
+
+    let dir = test_must(TempDir::new(), "tempdir");
+    let adapter = Arc::new(ToggleProtection(AtomicBool::new(false)));
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let (base_url, _) = spawn_mock_vietsage_server({
+        let delete_calls = Arc::clone(&delete_calls);
+        move |method, path, _| match (method, path) {
+            ("DELETE", "/api/biometric-workstations/current") => {
+                delete_calls.fetch_add(1, Ordering::SeqCst);
+                (200, json!({ "success": true }).to_string())
             }
             ("GET", "/api/biometric-workstations/commands") => (
                 200,
@@ -1268,421 +1340,60 @@ fn test_direct_account_login_bind_conflict_replace_and_entitlements() {
                     "command": null,
                     "enabledFeatures": [
                         "frontdesk.hn2n_cccd_scanner",
-                        "frontdesk.camera_integration"
-                    ]
+                        "frontdesk.camera_integration",
+                    ],
                 })
                 .to_string(),
             ),
             _ => (404, json!({ "error": "Not found" }).to_string()),
         }
     });
-
     let rt = test_must(
         ScannerRuntime::new_for_test_origin(
             dir.path().to_path_buf(),
             8765,
-            Some(Arc::clone(&adapter)),
+            Some(adapter.clone()),
             &base_url,
         ),
-        "runtime",
-    );
-
-    // Frontdesk logs in directly in-app
-    let info = test_must(
-        rt.login_with_password("letan@hotel.vn", "Secret123!"),
-        "login_with_password",
-    );
-    assert!(info.is_logged_in);
-    assert_eq!(info.role_code.as_deref(), Some("HOTEL_FRONTDESK"));
-    assert!(!info.trusted_web_handoff);
-
-    // First hotel only enables Camera -> scanner engine stays disabled
-    assert_eq!(rt.effective_features(), (false, true));
-    assert!(!rt.headless_engine.is_enabled());
-
-    // Switch to hotel with both features
-    let updated = test_must(rt.select_hotel("hotel-both"), "select hotel-both");
-    assert_eq!(updated.selected_hotel_id.as_deref(), Some("hotel-both"));
-    assert_eq!(rt.effective_features(), (true, true));
-    assert!(rt.headless_engine.is_enabled());
-
-    // Initial bind hits 409 Conflict with Tenant owner details
-    let conflict = rt.bind_workstation_with_account(Some("hotel-both"), false);
-    assert!(matches!(conflict, Err((StatusCode::CONFLICT, _))));
-    let status_before = rt.workstation_settings_json();
-    assert_eq!(
-        status_before
-            .pointer("/workstationConflict/boundByEmail")
-            .and_then(Value::as_str),
-        Some("tenant@vietsage.vn")
-    );
-
-    // Frontdesk confirms replacement -> binds cleanly and stores account ownership
-    let bound = test_must(
-        rt.bind_workstation_with_account(Some("hotel-both"), true),
-        "bind replace existing",
-    );
-    assert_eq!(bound.get("paired"), Some(&Value::Bool(true)));
-    let status_after = rt.workstation_settings_json();
-    assert_eq!(status_after.get("paired"), Some(&Value::Bool(true)));
-    assert_eq!(
-        status_after.get("hotelName").and_then(Value::as_str),
-        Some("Khách sạn Đầy Đủ")
-    );
-    assert_eq!(status_after.get("canUseScanner"), Some(&Value::Bool(true)));
-    assert_eq!(status_after.get("canUseCamera"), Some(&Value::Bool(true)));
-
-    let ws_store = WorkstationCredentialStore::new(dir.path().join("workstation.dpapi"), Some(adapter));
-    let enrolled = ws_store.load_enrollment();
-    assert_eq!(
-        enrolled.as_ref().and_then(|e| e.account_user_id.as_deref()),
-        Some("user-fd-1")
-    );
-    assert_eq!(
-        enrolled.as_ref().and_then(|e| e.auth_session_id.as_deref()),
-        Some("sess-fd-1")
-    );
-    rt.stop();
-}
-
-#[test]
-fn test_direct_app_login_trusted_web_ticket_handoff() {
-    let dir = test_must(TempDir::new(), "tempdir");
-    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
-    let captured_consent = Arc::new(Mutex::new(Vec::<bool>::new()));
-    let consent_log = Arc::clone(&captured_consent);
-    let origin_slot = Arc::new(std::sync::OnceLock::<String>::new());
-    let origin_for_srv = Arc::clone(&origin_slot);
-
-    let (base_url, _) = spawn_mock_vietsage_server(move |method, path, body| match (method, path) {
-        ("POST", "/api/auth/scanner/account/login") => {
-            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-            let consent = parsed
-                .get("trustedConsent")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            consent_log.lock().unwrap().push(consent);
-            (
-                200,
-                json!({
-                    "accessToken": "acc-direct-1",
-                    "refreshToken": "ref-direct-1",
-                    "accessTokenExpiresAt": 4_102_444_800_000.0,
-                    "email": "letan@hotel.vn",
-                    "userId": "user-fd-1",
-                    "sessionId": "sess-direct-1",
-                    "fullName": "Lễ tân",
-                    "roleCode": "HOTEL_FRONTDESK",
-                    "roleName": "Lễ tân",
-                    "trustedWebHandoff": consent,
-                    "hotels": []
-                })
-                .to_string(),
-            )
-        }
-        ("POST", "/api/auth/scanner/account/web-ticket") => {
-            let origin = origin_for_srv.get().cloned().unwrap_or_default();
-            (
-                200,
-                json!({
-                    "url": format!("{origin}/scanner/account/restore#ticket=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-                })
-                .to_string(),
-            )
-        }
-        ("DELETE", "/api/auth/scanner/account") => (200, json!({ "success": true }).to_string()),
-        _ => (404, json!({ "error": "Not found" }).to_string()),
-    });
-    let _ = origin_slot.set(base_url.clone());
-
-    let rt = test_must(
-        ScannerRuntime::new_for_test_origin(
-            dir.path().to_path_buf(),
-            8765,
-            Some(Arc::clone(&adapter)),
-            &base_url,
-        ),
-        "runtime",
-    );
-
-    // 1. Login with trusted_consent = false -> trusted_web_handoff stays false
-    let untrusted = test_must(
-        rt.login_with_password_with_consent("letan@hotel.vn", "Secret123!", false),
-        "login untrusted",
-    );
-    assert!(!untrusted.trusted_web_handoff);
-    assert!(rt.logout_account_and_disconnect());
-
-    // 2. Login with trusted_consent = true -> trusted_web_handoff = true & get_web_ticket succeeds
-    let trusted = test_must(
-        rt.login_with_password_with_consent("letan@hotel.vn", "Secret123!", true),
-        "login trusted",
-    );
-    assert!(trusted.trusted_web_handoff);
-    let url = test_must(rt.account_client.get_web_ticket(), "get web ticket");
-    assert!(url.starts_with(&format!("{base_url}/scanner/account/restore#ticket=")));
-    assert_eq!(*captured_consent.lock().unwrap(), vec![false, true]);
-    rt.stop();
-}
-
-#[test]
-fn test_dynamic_feature_revocation_and_outbox_isolation() {
-    let dir = test_must(TempDir::new(), "tempdir");
-    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
-
-    let (base_url, _) = spawn_mock_vietsage_server(|method, path, _| match (method, path) {
-        ("POST", "/api/auth/scanner/account/login") => (
-            200,
-            json!({
-                "accessToken": "acc-tenant-1",
-                "refreshToken": "ref-tenant-1",
-                "accessTokenExpiresAt": 4_102_444_800_000.0,
-                "email": "tenant@vietsage.vn",
-                "userId": "user-tenant-1",
-                "sessionId": "sess-tenant-1",
-                "roleCode": "TENANT_OWNER",
-                "roleName": "Chủ sở hữu",
-                "trustedWebHandoff": false,
-                "hotels": [{
-                    "id": "hotel-a",
-                    "name": "Hotel A",
-                    "enabledFeatures": [
-                        "frontdesk.hn2n_cccd_scanner",
-                        "frontdesk.camera_integration"
-                    ],
-                    "canUseScanner": true,
-                    "canUseCamera": true,
-                    "bound": false,
-                    "online": false,
-                    "boundByCurrentSession": false
-                }]
-            })
-            .to_string(),
-        ),
-        ("DELETE", "/api/auth/scanner/account") => (200, json!({ "success": true }).to_string()),
-        _ => (404, json!({}).to_string()),
-    });
-
-    let rt = test_must(
-        ScannerRuntime::new_for_test_origin(
-            dir.path().to_path_buf(),
-            8765,
-            Some(adapter),
-            &base_url,
-        ),
-        "runtime",
+        "scanner runtime",
     );
     test_must(
-        rt.login_with_password("tenant@vietsage.vn", "Secret123!"),
-        "login",
+        rt.workstation_store().save_token(
+            "station-token",
+            Some("hotel-1".to_string()),
+            Some("station-1".to_string()),
+            Some(base_url),
+        ),
+        "save station token",
     );
-    assert_eq!(rt.effective_features(), (true, true));
-    assert!(rt.headless_engine.is_enabled());
-
-    // Enqueue one pending camera event for hotel-a and one stale event for hotel-other
-    test_must(
-        rt.camera_outbox
-            .enqueue_for_hotel("hotel-a", "cam-1", 1, Utc::now(), None, None),
-        "enqueue hotel-a",
-    );
-    test_must(
-        rt.camera_outbox
-            .enqueue_for_hotel("hotel-other", "cam-2", 1, Utc::now(), None, None),
-        "enqueue hotel-other",
-    );
-    assert_eq!(test_must(rt.camera_outbox.pending_count(), "count pending"), 2);
-
     rt.sync_runtime_with_entitlements();
-    assert_eq!(
-        test_must(rt.camera_outbox.pending_count(), "count after other-hotel purge"),
-        1
-    );
-
-    // Super Admin revokes Camera integration while logged in
-    rt.account_client
-        .update_hotel_features("hotel-a", &["frontdesk.hn2n_cccd_scanner".to_string()]);
-    rt.sync_runtime_with_entitlements();
-
-    assert_eq!(rt.effective_features(), (true, false));
-    assert!(rt.headless_engine.is_enabled());
-    assert_eq!(
-        test_must(rt.camera_outbox.pending_count(), "count after camera disabled"),
-        0
-    );
-
-    // Super Admin revokes Scanner as well -> both disabled
-    rt.account_client.update_hotel_features("hotel-a", &[]);
-    rt.sync_runtime_with_entitlements();
-    assert_eq!(rt.effective_features(), (false, false));
-    assert!(!rt.headless_engine.is_enabled());
-    rt.stop();
-}
-
-#[test]
-fn test_logout_cascade_clears_credentials_queues_and_relocks_gate() {
-    let dir = test_must(TempDir::new(), "tempdir");
-    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
-
-    let (base_url, _) = spawn_mock_vietsage_server(|method, path, _| match (method, path) {
-        ("POST", "/api/auth/scanner/account/login") => (
-            200,
-            json!({
-                "accessToken": "acc-1",
-                "refreshToken": "ref-1",
-                "accessTokenExpiresAt": 4_102_444_800_000.0,
-                "email": "tenant@vietsage.vn",
-                "userId": "user-1",
-                "sessionId": "sess-1",
-                "roleCode": "TENANT_OWNER",
-                "roleName": "Chủ sở hữu",
-                "trustedWebHandoff": false,
-                "hotels": [{
-                    "id": "hotel-1",
-                    "name": "Hotel One",
-                    "enabledFeatures": [
-                        "frontdesk.hn2n_cccd_scanner",
-                        "frontdesk.camera_integration"
-                    ],
-                    "canUseScanner": true,
-                    "canUseCamera": true,
-                    "bound": false,
-                    "online": false,
-                    "boundByCurrentSession": false
-                }]
-            })
-            .to_string(),
-        ),
-        ("POST", "/api/auth/scanner/account/workstation/bind") => (
-            201,
-            json!({
-                "token": "ws-tok-1",
-                "hotelId": "hotel-1",
-                "hotelName": "Hotel One",
-                "workstationId": "ws-1",
-                "enabledFeatures": [
-                    "frontdesk.hn2n_cccd_scanner",
-                    "frontdesk.camera_integration"
-                ]
-            })
-            .to_string(),
-        ),
-        ("DELETE", "/api/auth/scanner/account") => (200, json!({ "success": true }).to_string()),
-        ("GET", "/api/biometric-workstations/commands") => (200, json!({ "command": null }).to_string()),
-        _ => (404, json!({}).to_string()),
-    });
-
-    let rt = test_must(
-        ScannerRuntime::new_for_test_origin(
-            dir.path().to_path_buf(),
-            8765,
-            Some(adapter),
-            &base_url,
-        ),
-        "runtime",
-    );
-    test_must(
-        rt.login_with_password("tenant@vietsage.vn", "Secret123!"),
-        "login",
-    );
-    // Auto-bind fires during login — verify it bound automatically
-    assert_eq!(rt.workstation_settings_json().get("paired"), Some(&Value::Bool(true)));
-
+    wait_for_workstation("existing station features", || rt.effective_features() == (true, true));
     test_must(
         rt.camera_outbox
             .enqueue_for_hotel("hotel-1", "cam-1", 1, Utc::now(), None, None),
-        "enqueue",
+        "enqueue event",
     );
-    assert!(rt.logout_account_and_disconnect());
 
-    assert!(!rt.account_client.is_logged_in());
-    assert!(!dir.path().join("account.dpapi").exists());
-    assert!(!dir.path().join("workstation.dpapi").exists());
+    adapter.0.store(true, Ordering::SeqCst);
+    let (failed_body, failed_status) = rt.disconnect_workstation();
+    assert_eq!(failed_status, StatusCode::INTERNAL_SERVER_ERROR, "{failed_body}");
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
     assert_eq!(rt.effective_features(), (false, false));
     assert!(!rt.headless_engine.is_enabled());
-    assert_eq!(test_must(rt.camera_outbox.pending_count(), "pending after logout"), 0);
-    assert_eq!(
-        rt.workstation_settings_json().get("paired"),
-        Some(&Value::Bool(false))
-    );
-    rt.stop();
-}
+    assert!(rt.workstation_store().load_enrollment().is_some());
+    assert_eq!(rt.workstation_settings_json()["needsDisconnect"], true);
 
-#[test]
-fn test_pending_logout_recovers_and_never_blocks_login() {
-    use vietsage_station::scanner::account_client::AccountCredentials;
-
-    let dir = test_must(TempDir::new(), "tempdir");
-    let adapter: Arc<dyn DpapiAdapter> = Arc::new(MockDpapiAdapter);
-    let delete_calls = Arc::new(AtomicUsize::new(0));
-    let delete_calls_srv = Arc::clone(&delete_calls);
-
-    let (base_url, _) = spawn_mock_vietsage_server(move |method, path, _| match (method, path) {
-        ("DELETE", "/api/auth/scanner/account") => {
-            let n = delete_calls_srv.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                // First delete simulates outage (500), second simulates already-gone session (403)
-                (500, json!({ "message": "Internal Server Error" }).to_string())
-            } else {
-                (403, json!({ "error": "FORBIDDEN", "message": "Forbidden" }).to_string())
-            }
-        }
-        ("POST", "/api/auth/scanner/account/login") => (
-            200,
-            json!({
-                "accessToken": "acc-fresh-1",
-                "refreshToken": "ref-fresh-1",
-                "accessTokenExpiresAt": 4_102_444_800_000.0,
-                "email": "tenant@vietsage.vn",
-                "userId": "user-1",
-                "sessionId": "sess-fresh-1",
-                "roleCode": "TENANT_OWNER",
-                "roleName": "Chủ sở hữu",
-                "trustedWebHandoff": false,
-                "hotels": []
-            })
-            .to_string(),
-        ),
-        _ => (404, json!({}).to_string()),
-    });
-
-    let rt = test_must(
-        ScannerRuntime::new_for_test_origin(
-            dir.path().to_path_buf(),
-            8765,
-            Some(Arc::clone(&adapter)),
-            &base_url,
-        ),
-        "runtime",
-    );
-
-    // Seed stuck pending_logout credentials like pre-migration failure
-    test_must(
-        rt.account_store.save(&AccountCredentials {
-            base_url: Some(base_url.clone()),
-            access_token: Some("stale-tok".to_string()),
-            refresh_token: Some("stale-ref".to_string()),
-            access_token_expires_at: Some(4_102_444_800_000.0),
-            email: Some("old@vietsage.vn".to_string()),
-            disabled: true,
-            pending_logout: true,
-            ..Default::default()
-        }),
-        "seed pending_logout",
-    );
-    assert!(!rt.account_client.is_logged_in());
-
-    // Even when prior DELETE fails with 500, user is NEVER blocked from fresh login
-    let info = test_must(
-        rt.login_with_password("tenant@vietsage.vn", "Secret123!"),
-        "login despite stale pending_logout",
-    );
-    assert!(info.is_logged_in);
-    assert_eq!(info.email.as_deref(), Some("tenant@vietsage.vn"));
-    assert!(delete_calls.load(Ordering::SeqCst) >= 1);
-
-    // Next logout receiving 403/404 clears local session instead of re-entering pending_logout loop
-    assert!(rt.logout_account_and_disconnect());
-    assert!(!dir.path().join("account.dpapi").exists());
+    adapter.0.store(false, Ordering::SeqCst);
+    let (body, status) = rt.disconnect_workstation();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(body["paired"], false);
+    assert_eq!(body["pendingRevocation"], false);
+    assert!(rt.workstation_store().load_enrollment().is_none());
+    assert_eq!(rt.effective_features(), (false, false));
+    assert!(!rt.headless_engine.is_enabled());
+    assert_eq!(test_must(rt.camera_outbox.pending_count(), "pending after disconnect"), 0);
+    assert_eq!(rt.workstation_settings_json()["paired"], false);
     rt.stop();
 }
 
@@ -1717,18 +1428,16 @@ fn test_error_normalization_for_http_and_internal_errors() {
 
 #[test]
 fn test_pkce_cancel_returns_clean_html_and_wakes_immediately() {
-    use vietsage_station::scanner::pkce_flow::build_account_connect_flow;
-
     let flow = test_must(
-        build_account_connect_flow("https://vietsage.com"),
-        "build account connect flow",
+        build_device_connect_flow("https://vietsage.com"),
+        "build workstation connect flow",
     );
     let mut s = test_must(
         TcpStream::connect(("127.0.0.1", flow.port)),
         "connect callback socket",
     );
     let req = format!(
-        "GET /vietsage-scanner/account?error=access_denied&state={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        "GET /vietsage-scanner/connect?error=access_denied&state={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
         flow.state, flow.port
     );
     test_must(s.write_all(req.as_bytes()), "write cancel callback");
@@ -3588,18 +3297,29 @@ fn test_camera_photo_file_write_failure_preserves_count() {
 
 #[tokio::test]
 async fn test_camera_photo_loopback_endpoint_ticket_redemption_and_cors() {
-    use vietsage_station::scanner::account_client::AccountCredentials;
     use vietsage_station::scanner::receiver_server::ScannerRuntime;
-    use vietsage_station::scanner::workstation_client::WorkstationEnrollment;
 
     let tmp = TempDir::new().unwrap();
 
     // Spawn mock cloud server that accepts photo ticket redemption
     let test_event_id = "ev-loopback-ticket-999";
-    let (cloud_url, hits) = spawn_mock_vietsage_server({
+    let ticket_redemptions = Arc::new(AtomicUsize::new(0));
+    let (cloud_url, _) = spawn_mock_vietsage_server({
         let ev_id = test_event_id.to_string();
+        let ticket_redemptions = Arc::clone(&ticket_redemptions);
         move |method, path, body| {
+            if method == "GET" && path == "/api/biometric-workstations/commands" {
+                return (
+                    200,
+                    json!({
+                        "command": null,
+                        "enabledFeatures": ["frontdesk.camera_integration"],
+                    })
+                    .to_string(),
+                );
+            }
             if method == "POST" && path == "/api/camera-events/photo-tickets/redeem" {
+                ticket_redemptions.fetch_add(1, Ordering::SeqCst);
                 let parsed: Value = serde_json::from_str(body).unwrap();
                 if parsed["ticket"] == "valid-ticket-123" {
                     return (
@@ -3630,27 +3350,23 @@ async fn test_camera_photo_loopback_endpoint_ticket_redemption_and_cors() {
 
     let ws_store = rt.workstation_store();
     test_must(
-        rt.account_store.save(&AccountCredentials {
-            base_url: Some(cloud_url.clone()),
-            access_token: Some("test-user-access".to_string()),
-            refresh_token: Some("test-user-refresh".to_string()),
-            access_token_expires_at: Some(4_102_444_800_000.0),
-            user_id: Some("test-user".to_string()),
-            ..Default::default()
-        }),
-        "seed mock station account",
-    );
-    test_must(
-        ws_store.save_enrollment(&WorkstationEnrollment {
-            token: Some("ws-token-123".to_string()),
-            hotel_id: Some("hotel-loopback".to_string()),
-            workstation_id: Some("ws-1".to_string()),
-            account_user_id: Some("test-user".to_string()),
-            base_url: Some(cloud_url.clone()),
-            ..Default::default()
-        }),
+        ws_store.save_token(
+            "ws-token-123",
+            Some("hotel-loopback".to_string()),
+            Some("ws-1".to_string()),
+            Some(cloud_url.clone()),
+        ),
         "seed mock workstation",
     );
+    let agent = rt.make_agent(&cloud_url);
+    test_must(
+        test_must(
+            tokio::task::spawn_blocking(move || agent.poll_command("ws-token-123")).await,
+            "wait for workstation permission poll",
+        ),
+        "poll workstation permissions",
+    );
+    assert_eq!(rt.effective_features(), (false, true));
 
     // Save a photo for that event in PhotoStore
     let rgb = vec![100_u8; 300];
@@ -3734,7 +3450,8 @@ async fn test_camera_photo_loopback_endpoint_ticket_redemption_and_cors() {
     let tamper_resp = app.oneshot(tamper_req).await.unwrap();
     assert_eq!(tamper_resp.status(), StatusCode::BAD_REQUEST);
 
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ticket_redemptions.load(Ordering::SeqCst), 1);
+    rt.stop();
 }
 
 #[test]

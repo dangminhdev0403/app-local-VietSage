@@ -25,6 +25,9 @@ use crate::scanner::local_secrets::{DpapiAdapter, RealDpapiAdapter};
 use crate::scanner::local_storage::atomic_write_bytes;
 use crate::scanner::security_push_store::SecurityPushStore;
 
+pub(crate) const FEATURE_CCCD_SCANNER: &str = "frontdesk.hn2n_cccd_scanner";
+pub(crate) const FEATURE_CAMERA_INTEGRATION: &str = "frontdesk.camera_integration";
+
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub message: String,
@@ -483,8 +486,8 @@ struct AgentState {
     last_auth_error: Option<String>,
 }
 
-pub type OnFeaturesFn = Arc<dyn Fn(Option<String>, Vec<String>) + Send + Sync>;
-pub type OnAuthRejectedFn = Arc<dyn Fn() + Send + Sync>;
+pub type OnFeaturesFn = Arc<dyn Fn(&str, Vec<String>) + Send + Sync>;
+pub type OnAuthRejectedFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct WorkstationAgent {
     pub base_url: String,
@@ -529,7 +532,7 @@ impl WorkstationAgent {
             stop_flag: Arc::new(AtomicBool::new(false)),
             revocation_lock: Mutex::new(()),
             state: Mutex::new(AgentState {
-                status: "online".to_string(),
+                status: "connecting".to_string(),
                 last_auth_error: None,
             }),
         }
@@ -611,7 +614,7 @@ impl WorkstationAgent {
         Ok(hotel_id.unwrap_or_default())
     }
 
-    pub fn enroll(&self, code: &str, verifier: &str) -> Result<Value, ApiError> {
+    pub fn enroll(&self, code: &str, verifier: &str) -> Result<String, ApiError> {
         let result = request_json(
             &format!("{}/api/biometric-workstations/enroll", self.base_url),
             "POST",
@@ -622,23 +625,34 @@ impl WorkstationAgent {
         let token = result
             .get("token")
             .and_then(|v| v.as_str())
+            .filter(|token| !token.is_empty())
             .ok_or_else(|| ApiError::value("Thiếu token từ VietSage"))?;
         let hotel_id = result
             .get("hotelId")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .filter(|hotel_id| !hotel_id.is_empty())
+            .ok_or_else(|| ApiError::value("VietSage chưa trả thông tin khách sạn"))?;
         let workstation_id = result
             .get("workstationId")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        self.credential_store.save_token(
+            .filter(|workstation_id| !workstation_id.is_empty())
+            .ok_or_else(|| ApiError::value("VietSage chưa trả thông tin trạm"))?;
+        if let Err(error) = self.credential_store.save_token(
             token,
-            hotel_id,
-            workstation_id,
+            Some(hotel_id.to_owned()),
+            Some(workstation_id.to_owned()),
             Some(self.base_url.clone()),
-        )?;
-        self.set_status("online", None);
-        Ok(result)
+        ) {
+            let _ = request_json(
+                &format!("{}/api/biometric-workstations/current", self.base_url),
+                "DELETE",
+                Some(token),
+                None,
+                10.0,
+            );
+            return Err(error);
+        }
+        Ok(hotel_id.to_owned())
     }
 
     pub fn disconnect(&self) -> DisconnectResult {
@@ -660,9 +674,16 @@ impl WorkstationAgent {
                 pending: false,
             };
         }
-        let _ = self
+        if self
             .credential_store
-            .mark_pending_revocation(Some(&self.base_url));
+            .mark_pending_revocation(Some(&self.base_url))
+            .is_err()
+        {
+            return DisconnectResult {
+                acknowledged: false,
+                pending: false,
+            };
+        }
         (self.on_command)(None);
         let acknowledged = self.retry_pending_disconnect_locked();
         DisconnectResult {
@@ -768,12 +789,11 @@ impl WorkstationAgent {
                     .map(String::from)
                     .collect();
                 if let Some(ref cb) = self.on_features {
-                    let hotel_id = self
-                        .credential_store
-                        .load_enrollment()
-                        .and_then(|e| e.hotel_id);
-                    cb(hotel_id, features);
+                    cb(token, features);
                 }
+            }
+            if self.stop_flag.load(Ordering::Relaxed) || !self.is_current_camera_token(token) {
+                return Ok(());
             }
             let cmd = resp.get("command").and_then(|c| {
                 let id = c.get("scanRequestId")?.as_str()?.to_string();
@@ -1096,7 +1116,7 @@ impl WorkstationAgent {
                 if !self.credential_store.is_disabled() {
                     if self.camera_enabled.load(Ordering::Relaxed) {
                         let now_inst = Instant::now();
-                        self.handle_camera_result(self.sync_camera_inventory(now_inst));
+                        self.handle_drain_result(&token, self.sync_camera_inventory(now_inst));
                     }
                     match self.poll_command(&token) {
                         Ok(_) => self.set_status("online", None),
@@ -1104,7 +1124,7 @@ impl WorkstationAgent {
                             if matches!(err.status, Some(401 | 403)) {
                                 self.set_status("unavailable", Some("Trạm chưa được VietSage xác thực"));
                                 if let Some(ref cb) = self.on_auth_rejected {
-                                    cb();
+                                    cb(&token);
                                 }
                                 self.sleep_interruptible(
                                     (self.interval * 5).min(Duration::from_secs(10)),
@@ -1114,10 +1134,10 @@ impl WorkstationAgent {
                             self.set_status("offline", None);
                         }
                     }
-                    self.handle_drain_result(self.drain_events());
+                    self.handle_drain_result(&token, self.drain_events());
                     if self.camera_enabled.load(Ordering::Relaxed) {
-                        self.handle_camera_result(self.drain_camera_events(None, 50));
-                        self.handle_camera_result(self.drain_camera_photos(None, 10));
+                        self.handle_drain_result(&token, self.drain_camera_events(None, 50));
+                        self.handle_drain_result(&token, self.drain_camera_photos(None, 10));
                     }
                 }
             } else if let Some(ref tracker) = self.inventory_tracker {
@@ -1127,19 +1147,13 @@ impl WorkstationAgent {
         }
     }
 
-    fn handle_camera_result<T>(&self, result: Result<T, ApiError>) {
-        if let Err(err) = result && err.status == Some(401) {
-            self.handle_drain_result::<()>(Err(err));
-        }
-    }
-
-    fn handle_drain_result<T>(&self, res: Result<T, ApiError>) {
+    fn handle_drain_result<T>(&self, token: &str, res: Result<T, ApiError>) {
         if let Err(err) = res
-            && matches!(err.status, Some(401 | 403))
+            && err.status == Some(401)
         {
             self.set_status("unavailable", Some("Trạm chưa được VietSage xác thực"));
             if let Some(ref cb) = self.on_auth_rejected {
-                cb();
+                cb(token);
             }
         }
     }

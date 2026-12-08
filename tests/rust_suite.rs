@@ -196,7 +196,8 @@ fn test_pkce_s256_and_ephemeral_callback_server() {
         assert!(resp.contains("Referrer-Policy: no-referrer"));
         assert!(resp.contains(r#"href="https://vietsage.com/api/auth/post-login""#));
         assert!(resp.contains(r#"content="3;url=https://vietsage.com/api/auth/post-login""#));
-        assert!(resp.contains("Về trang làm việc"));
+        assert!(resp.contains("Kết nối thành công"));
+        assert!(resp.contains("Mở VietSage"));
         assert!(resp.contains("window.location.replace(targetUrl)"));
     }
 

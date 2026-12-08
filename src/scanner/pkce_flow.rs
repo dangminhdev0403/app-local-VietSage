@@ -224,9 +224,9 @@ fn render_success_html(workspace_url: Option<&str>) -> String {
                 r#"  <meta http-equiv="refresh" content="{AUTO_REDIRECT_SECONDS};url={escaped_href}">"#
             );
             let block = format!(
-                r#"    <p class="countdown" id="redirect-status" role="status" aria-live="polite">Tự động chuyển về trang làm việc sau <strong id="countdown">{AUTO_REDIRECT_SECONDS}</strong> giây...</p>
+                r#"    <p class="countdown" id="redirect-status" role="status" aria-live="polite">Tự động mở VietSage sau <strong id="countdown">{AUTO_REDIRECT_SECONDS}</strong> giây...</p>
     <div class="actions">
-      <a class="btn" id="workspace-link" href="{escaped_href}" rel="noopener noreferrer">Về trang làm việc</a>
+      <a class="btn" id="workspace-link" href="{escaped_href}" rel="noopener noreferrer">Mở VietSage</a>
     </div>"#
             );
             let script = format!(
@@ -242,7 +242,7 @@ fn render_success_html(workspace_url: Option<&str>) -> String {
         if (remaining <= 0) {{
           window.clearInterval(timer);
           if (statusEl) {{
-            statusEl.textContent = "Đang chuyển về trang làm việc...";
+            statusEl.textContent = "Đang mở VietSage...";
           }}
           window.location.replace(targetUrl);
           return;
@@ -265,9 +265,9 @@ fn render_success_html(workspace_url: Option<&str>) -> String {
     };
 
     render_status_html(
-        "VietSage Trạm lễ tân · Đã nhận xác nhận",
-        "Đã nhận xác nhận",
-        "Kiểm tra kết quả ghép trạm trong ứng dụng VietSage Trạm lễ tân.",
+        "VietSage Trạm lễ tân · Kết nối thành công",
+        "Kết nối thành công",
+        "Trạm lễ tân đã sẵn sàng. Bạn có thể mở VietSage để làm việc ngay.",
         false,
         &meta_refresh,
         &redirect_block,

@@ -23,14 +23,16 @@ use url::Url;
 
 use crate::scanner::hn212_client::{ScannedCardPreview, READER_STATE_FRESHNESS_S};
 use crate::scanner::receiver_server::ScannerRuntime;
+use crate::scanner::web_account::{load_web_account, save_web_account, WebAccountCredentials};
 use crate::scanner::workstation_client::is_local_dev_mode;
 use crate::ui::camera_panel::CameraPanel;
+use crate::ui::web_portal::focus_existing_web_portal;
 use crate::updater::{
     PendingUpdateLaunch, UpdatePhase, UpdateSnapshot, APP_VERSION,
 };
 use crate::ui::theme::{
     action_button, action_button_with_icon, app_icon_rgba, card_frame, configure_fonts_and_style,
-    confirm_modal, create_botanical_bg_texture, hairline_divider, header_mode_pill,
+    confirm_modal, create_botanical_bg_texture, hairline_divider,
     load_brand_logo_texture, notice_banner, paint_botanical_background, paint_brand_logo,
     paint_cccd_empty_illustration, rt_bold, rt_regular, rt_semibold, section_accent_bar,
     segmented_item, status_pill, status_pill_with_icon, toggle_switch, ButtonIcon, ButtonVariant,
@@ -41,6 +43,7 @@ use crate::ui::theme::{
 pub enum StationTab {
     Scanner,
     Camera,
+    Account,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +63,20 @@ pub struct WindowWakeHandle {
 }
 
 impl WindowWakeHandle {
+    #[must_use]
+    pub fn notify_service_alert(&self, title: &str, message: &str, urgent: bool) -> bool {
+        #[cfg(windows)]
+        {
+            let hwnd = self.hwnd.load(Ordering::Acquire);
+            hwnd != 0 && super::windows_service_alert::notify(hwnd, title, message, urgent)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (title, message, urgent);
+            false
+        }
+    }
+
     pub fn bind(&self, ctx: &egui::Context, local_dev: bool) {
         *self
             .egui_ctx
@@ -164,8 +181,10 @@ struct TrayMenuState {
 #[derive(Clone)]
 struct TrayMenuIds {
     id_open: MenuId,
+    id_open_portal: MenuId,
     id_tab_scanner: Option<MenuId>,
     id_tab_camera: Option<MenuId>,
+    id_tab_account: MenuId,
     id_check_hn212: Option<MenuId>,
     id_startup: Option<MenuId>,
     id_disconnect: Option<MenuId>,
@@ -235,6 +254,12 @@ pub struct StationApp {
     card_photo_texture: Option<TextureHandle>,
     card_photo_sequence: u64,
 
+    web_email: String,
+    web_password: String,
+    web_show_password: bool,
+    web_has_saved: bool,
+    web_portal_child: Option<std::process::Child>,
+
     update_snapshot: UpdateSnapshot,
     prompted_mandatory_version: Option<String>,
     pending_update: Arc<Mutex<Option<PendingUpdateLaunch>>>,
@@ -248,6 +273,28 @@ pub struct StationApp {
     wake_handle: Arc<WindowWakeHandle>,
     tray_exit_id: Arc<Mutex<Option<MenuId>>>,
     tray: SharedTray,
+}
+
+fn spawn_web_portal_process(url: Option<&str>) -> Result<Option<std::process::Child>, String> {
+    if focus_existing_web_portal(url) {
+        return Ok(None);
+    }
+    let exe = env::current_exe().map_err(|_| "Không xác định được đường dẫn ứng dụng.".to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("--web-portal");
+    if let Some(target) = url {
+        cmd.arg("--url").arg(target);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map(Some).map_err(|err| err.to_string())
 }
 
 impl StationApp {
@@ -392,6 +439,12 @@ impl StationApp {
             *cell.borrow_mut() = Some(Rc::downgrade(&tray));
         });
 
+        let saved_web = load_web_account().ok().flatten();
+        let (web_email, web_password, web_has_saved) = match saved_web {
+            Some(c) => (c.email, c.password, true),
+            None => (String::new(), String::new(), false),
+        };
+
         let mut app = Self {
             scanner,
             camera_panel,
@@ -428,6 +481,11 @@ impl StationApp {
             last_scanned_card: None,
             card_photo_texture: None,
             card_photo_sequence: 0,
+            web_email,
+            web_password,
+            web_show_password: false,
+            web_has_saved,
+            web_portal_child: None,
             update_snapshot,
             prompted_mandatory_version: None,
             pending_update,
@@ -570,10 +628,12 @@ impl StationApp {
         if !paired && !self.needs_disconnect {
             self.confirm_disconnect = false;
         }
-        match (self.can_use_scanner, self.can_use_camera) {
-            (true, false) => self.active_tab = StationTab::Scanner,
-            (false, true) => self.active_tab = StationTab::Camera,
-            _ => {}
+        if self.active_tab != StationTab::Account {
+            match (self.can_use_scanner, self.can_use_camera) {
+                (true, false) => self.active_tab = StationTab::Scanner,
+                (false, true) => self.active_tab = StationTab::Camera,
+                _ => {}
+            }
         }
 
         if let Some(err) = ["connectionError", "authError"]
@@ -725,16 +785,44 @@ impl StationApp {
                 }
             }
             "pair" => match scanner.device_connect_flow() {
-                Ok(url) => match open::that(&url) {
-                    Ok(()) => None,
-                    Err(_) => Some((
-                        StatusTone::Danger,
-                        "Chưa mở được trình duyệt. Kiểm tra trình duyệt mặc định của Windows rồi thử lại."
-                            .to_string(),
-                    )),
+                Ok(url) => match spawn_web_portal_process(Some(&url)) {
+                    Ok(_) => None,
+                    Err(_) => match open::that(&url) {
+                        Ok(()) => None,
+                        Err(_) => Some((
+                            StatusTone::Danger,
+                            "Chưa mở được cửa sổ ghép trạm. Vui lòng thử lại."
+                                .to_string(),
+                        )),
+                    },
                 },
                 Err(error) => Some((StatusTone::Danger, error)),
             },
+            "reconnect" => {
+                let (val, status) = scanner.disconnect_workstation();
+                if status.is_server_error() {
+                    let message = val
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|message| !message.trim().is_empty())
+                        .unwrap_or("Không thể ngắt kết nối trạm cũ. Vui lòng thử lại.");
+                    return Some((StatusTone::Danger, message.to_owned()));
+                }
+                match scanner.device_connect_flow() {
+                    Ok(url) => match spawn_web_portal_process(Some(&url)) {
+                        Ok(_) => None,
+                        Err(_) => match open::that(&url) {
+                            Ok(()) => None,
+                            Err(_) => Some((
+                                StatusTone::Danger,
+                                "Chưa mở được cửa sổ ghép trạm. Vui lòng thử lại."
+                                    .to_string(),
+                            )),
+                        },
+                    },
+                    Err(error) => Some((StatusTone::Danger, error)),
+                }
+            }
             "disconnect" => {
                 let (val, status) = scanner.disconnect_workstation();
                 if status.is_server_error() {
@@ -789,7 +877,8 @@ impl StationApp {
         self.refresh_scanner_status();
         if let Some(t) = tab
             && ((t == StationTab::Scanner && self.can_use_scanner)
-                || (t == StationTab::Camera && self.can_use_camera))
+                || (t == StationTab::Camera && self.can_use_camera)
+                || t == StationTab::Account)
         {
             self.active_tab = t;
         }
@@ -869,10 +958,14 @@ impl StationApp {
             for id in clicked_menu_ids {
                 if id == ids.id_open {
                     self.show_window(ctx, None);
+                } else if id == ids.id_open_portal {
+                    self.open_vietsage_portal();
                 } else if ids.id_tab_scanner.as_ref() == Some(&id) {
                     self.show_window(ctx, Some(StationTab::Scanner));
                 } else if ids.id_tab_camera.as_ref() == Some(&id) {
                     self.show_window(ctx, Some(StationTab::Camera));
+                } else if id == ids.id_tab_account {
+                    self.show_window(ctx, Some(StationTab::Account));
                 } else if ids.id_check_hn212.as_ref() == Some(&id) && self.can_use_scanner {
                     self.run_action("reader");
                 } else if ids.id_startup.as_ref() == Some(&id) {
@@ -963,18 +1056,34 @@ impl StationApp {
                         status_pill(ui, StatusTone::Warning, "LOCAL DEV");
                     }
 
-                    if self.can_use_scanner && self.can_use_camera {
-                        ui.add_space(14.0);
+                    ui.add_space(14.0);
 
-                        egui::Frame::none()
-                            .fill(SURFACE_SUBTLE)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .rounding(Rounding::same(20.0))
-                            .inner_margin(Margin::same(3.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    if segmented_item(
+                    egui::Frame::none()
+                        .fill(SURFACE_SUBTLE)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .rounding(Rounding::same(20.0))
+                        .inner_margin(Margin::same(3.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if !self.can_use_scanner
+                                    && !self.can_use_camera
+                                    && segmented_item(
+                                        ui,
+                                        "Máy trạm",
+                                        self.active_tab != StationTab::Account,
+                                        true,
+                                        108.0,
+                                        32.0,
+                                        self.paired.then_some(StatusTone::Success),
+                                    )
+                                    .clicked()
+                                {
+                                    self.active_tab = StationTab::Scanner;
+                                }
+
+                                if self.can_use_scanner
+                                    && segmented_item(
                                         ui,
                                         "Máy quét CCCD",
                                         self.active_tab == StationTab::Scanner,
@@ -984,10 +1093,11 @@ impl StationApp {
                                         None,
                                     )
                                     .clicked()
-                                    {
-                                        self.active_tab = StationTab::Scanner;
-                                    }
+                                {
+                                    self.active_tab = StationTab::Scanner;
+                                }
 
+                                if self.can_use_camera {
                                     let cam_label = if live_cams > 0 {
                                         format!("Camera ({live_cams})")
                                     } else {
@@ -1008,23 +1118,41 @@ impl StationApp {
                                     {
                                         self.active_tab = StationTab::Camera;
                                     }
-                                });
+                                }
+
+                                let account_indicator =
+                                    self.web_has_saved.then_some(StatusTone::Success);
+                                if segmented_item(
+                                    ui,
+                                    "Tài khoản",
+                                    self.active_tab == StationTab::Account,
+                                    true,
+                                    108.0,
+                                    32.0,
+                                    account_indicator,
+                                )
+                                .clicked()
+                                {
+                                    self.sync_saved_web_account();
+                                    self.active_tab = StationTab::Account;
+                                }
                             });
-                    } else if self.can_use_scanner {
-                        ui.add_space(14.0);
-                        header_mode_pill(ui, ButtonIcon::IdCard, "Máy quét CCCD");
-                    } else if self.can_use_camera {
-                        ui.add_space(14.0);
-                        let cam_label = if live_cams > 0 {
-                            format!("Camera ({live_cams})")
-                        } else {
-                            "Camera".to_string()
-                        };
-                        header_mode_pill(ui, ButtonIcon::Camera, &cam_label);
-                    }
+                        });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        if action_button(
+                            ui,
+                            "Mở VietSage",
+                            ButtonVariant::Primary,
+                            true,
+                            Some(124.0),
+                            32.0,
+                        )
+                        .clicked()
+                        {
+                            self.open_vietsage_portal();
+                        }
                         if self.update_snapshot.enabled {
                             match self.update_snapshot.phase {
                                 UpdatePhase::ReadyToInstall => {
@@ -1082,6 +1210,166 @@ impl StationApp {
                 [header_rect.left_bottom(), header_rect.right_bottom()],
                 Stroke::new(1.0_f32, BORDER),
             );
+    }
+
+    fn sync_saved_web_account(&mut self) {
+        if let Ok(Some(creds)) = load_web_account() {
+            self.web_email = creds.email;
+            self.web_password = creds.password;
+            self.web_has_saved = true;
+        }
+    }
+
+    fn open_vietsage_portal(&mut self) {
+        if focus_existing_web_portal(None) {
+            self.set_notice(
+                StatusTone::Success,
+                "Đã mở lại cửa sổ VietSage đang chạy.",
+            );
+            return;
+        }
+        if let Some(child) = self.web_portal_child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => {
+                    self.web_portal_child = None;
+                    self.sync_saved_web_account();
+                }
+            }
+        }
+
+        match spawn_web_portal_process(None) {
+            Ok(Some(child)) => {
+                self.web_portal_child = Some(child);
+                self.set_notice(StatusTone::Success, "Đang mở VietSage…");
+            }
+            Ok(None) => {
+                self.set_notice(
+                    StatusTone::Success,
+                    "Đã mở lại cửa sổ VietSage đang chạy.",
+                );
+            }
+            Err(err) => {
+                self.set_notice(
+                    StatusTone::Danger,
+                    format!("Không thể mở cửa sổ VietSage: {err}"),
+                );
+            }
+        }
+    }
+
+    fn show_account_tab(&mut self, ui: &mut egui::Ui) {
+        let avail_w = ui.available_width();
+        let card_w = avail_w.clamp(380.0, 560.0);
+        let side_pad = ((avail_w - card_w) * 0.5).max(0.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if side_pad > 0.0 {
+                        ui.add_space(side_pad);
+                    }
+                    card_frame(24.0).show(ui, |ui| {
+                        let inner_w = (card_w - 48.0).max(300.0);
+                        ui.set_width(inner_w);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 12.0;
+
+                            ui.horizontal(|ui| {
+                                section_accent_bar(ui);
+                                ui.add_space(8.0);
+                                ui.label(rt_bold("Tài khoản VietSage", 17.0, GREEN_INK));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if self.web_has_saved {
+                                        status_pill(ui, StatusTone::Success, "Đã lưu");
+                                    } else {
+                                        status_pill(ui, StatusTone::Neutral, "Chưa lưu");
+                                    }
+                                });
+                            });
+
+                            ui.label(rt_regular(
+                                "Tự động đăng nhập khi mở VietSage.",
+                                13.5,
+                                MUTED,
+                            ));
+
+                            hairline_divider(ui);
+
+                            ui.label(rt_semibold("Email / Tài khoản", 13.5, INK));
+                            ui.add_sized(
+                                [inner_w, 36.0],
+                                egui::TextEdit::singleline(&mut self.web_email)
+                                    .hint_text("VD: letan@khachsan.vn")
+                                    .margin(Margin::symmetric(10.0, 8.0)),
+                            );
+
+                            ui.horizontal(|ui| {
+                                ui.label(rt_semibold("Mật khẩu", 13.5, INK));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let toggle_text = if self.web_show_password {
+                                        "Ẩn mật khẩu"
+                                    } else {
+                                        "Hiện mật khẩu"
+                                    };
+                                    if ui
+                                        .small_button(rt_regular(toggle_text, 12.5, GREEN_INK))
+                                        .clicked()
+                                    {
+                                        self.web_show_password = !self.web_show_password;
+                                    }
+                                });
+                            });
+                            ui.add_sized(
+                                [inner_w, 36.0],
+                                egui::TextEdit::singleline(&mut self.web_password)
+                                    .password(!self.web_show_password)
+                                    .hint_text("Nhập mật khẩu đăng nhập VietSage")
+                                    .margin(Margin::symmetric(10.0, 8.0)),
+                            );
+
+                            if !self.notice.is_empty()
+                                && notice_banner(ui, self.notice_tone, &self.notice, true)
+                            {
+                                self.clear_notice();
+                            }
+
+                            ui.add_space(4.0);
+                            if action_button(
+                                ui,
+                                "Lưu tài khoản",
+                                ButtonVariant::Primary,
+                                true,
+                                Some(inner_w),
+                                40.0,
+                            )
+                            .clicked()
+                            {
+                                let creds = WebAccountCredentials {
+                                    email: self.web_email.clone(),
+                                    password: self.web_password.clone(),
+                                };
+                                match save_web_account(&creds) {
+                                    Ok(()) => {
+                                        self.web_email = creds.email.trim().to_string();
+                                        self.web_has_saved = true;
+                                        self.set_notice(
+                                            StatusTone::Success,
+                                            "Đã lưu tài khoản thành công.",
+                                        );
+                                    }
+                                    Err(msg) => {
+                                        self.set_notice(StatusTone::Danger, msg);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+                ui.add_space(16.0);
+            });
     }
 
     fn show_connection_gate(&mut self, ui: &mut egui::Ui) {
@@ -1145,9 +1433,68 @@ impl StationApp {
                                 return;
                             }
 
+                            let reader_state = self.scanner.headless_engine.state.get();
+                            let reader_detected = reader_state.online
+                                || self
+                                    .scanner
+                                    .headless_engine
+                                    .state
+                                    .has_valid_reader_state(READER_STATE_FRESHNESS_S);
+                            let camera_count = self.camera_panel().total_camera_count();
+                            let has_detected_device = reader_detected || camera_count > 0;
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.horizontal(|ui| {
+                                    ui.label(rt_regular("Đầu đọc CCCD HN-212", 14.0, MUTED));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        status_pill(
+                                            ui,
+                                            if reader_detected {
+                                                StatusTone::Success
+                                            } else {
+                                                StatusTone::Neutral
+                                            },
+                                            if reader_detected {
+                                                "Đã phát hiện"
+                                            } else {
+                                                "Chưa phát hiện"
+                                            },
+                                        );
+                                    });
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(rt_regular("Camera", 14.0, MUTED));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        status_pill(
+                                            ui,
+                                            if camera_count > 0 {
+                                                StatusTone::Success
+                                            } else {
+                                                StatusTone::Neutral
+                                            },
+                                            if camera_count > 0 {
+                                                "Đã cấu hình"
+                                            } else {
+                                                "Chưa có"
+                                            },
+                                        );
+                                    });
+                                });
+                            });
+
+                            if !has_detected_device {
+                                notice_banner(
+                                    ui,
+                                    StatusTone::Warning,
+                                    "Chưa phát hiện thiết bị. Hãy cắm đầu đọc CCCD HN-212 (hoặc cấu hình Camera) để app tự nhận diện trước khi ghép trạm.",
+                                    false,
+                                );
+                            }
+
                             let busy = self.busy.contains("pair");
                             let label = if busy {
-                                "Đang mở trình duyệt…"
+                                "Đang mở cửa sổ ghép trạm…"
                             } else if self.pending_connect {
                                 "Mở lại trang ghép trạm"
                             } else {
@@ -1157,13 +1504,28 @@ impl StationApp {
                                 ui,
                                 label,
                                 ButtonVariant::Primary,
-                                !busy && !self.pending_revocation,
+                                has_detected_device && !busy && !self.pending_revocation,
                                 Some(inner_w),
                                 40.0,
                             )
                             .clicked()
                             {
                                 self.run_action("pair");
+                            }
+
+                            if !has_detected_device
+                                && action_button_with_icon(
+                                    ui,
+                                    "Kiểm tra lại thiết bị",
+                                    ButtonVariant::Secondary,
+                                    !self.busy.contains("reader"),
+                                    Some(inner_w),
+                                    36.0,
+                                    Some(ButtonIcon::Refresh),
+                                )
+                                .clicked()
+                            {
+                                self.run_action("reader");
                             }
                         });
                     });
@@ -1217,7 +1579,23 @@ impl StationApp {
                         self.clear_notice();
                         self.scanner.clear_ui_errors();
                     }
-                    self.show_disconnect_button(ui, 146.0, 38.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if action_button(
+                            ui,
+                            "Mở VietSage",
+                            ButtonVariant::Primary,
+                            true,
+                            Some(124.0),
+                            38.0,
+                        )
+                        .clicked()
+                        {
+                            self.open_vietsage_portal();
+                        }
+                        self.show_reconnect_button(ui, 120.0, 38.0);
+                        self.show_disconnect_button(ui, 128.0, 38.0);
+                    });
                 });
             });
         });
@@ -1233,11 +1611,35 @@ impl StationApp {
                 }
                 status_pill(ui, self.station_tone, &self.station_status_label);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.show_disconnect_button(ui, 138.0, 34.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    self.show_disconnect_button(ui, 128.0, 34.0);
+                    self.show_reconnect_button(ui, 118.0, 34.0);
                 });
             });
         });
         ui.add_space(10.0);
+    }
+
+    fn show_reconnect_button(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
+        let busy = self.busy.contains("reconnect") || self.busy.contains("disconnect") || self.busy.contains("pair");
+        let label = if self.busy.contains("reconnect") {
+            "Đang kết nối lại…"
+        } else {
+            "Kết nối lại"
+        };
+        if action_button_with_icon(
+            ui,
+            label,
+            ButtonVariant::Secondary,
+            (self.paired || self.needs_disconnect) && !self.pending_revocation && !busy,
+            Some(width),
+            height,
+            Some(ButtonIcon::Refresh),
+        )
+        .clicked()
+        {
+            self.run_action("reconnect");
+        }
     }
 
     fn show_disconnect_button(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
@@ -1374,7 +1776,11 @@ impl StationApp {
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.show_disconnect_button(ui, btn_w, 40.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                self.show_reconnect_button(ui, btn_w, 34.0);
+                                self.show_disconnect_button(ui, btn_w, 34.0);
+                            });
                         });
                     },
                 );
@@ -1434,13 +1840,13 @@ impl StationApp {
                             ui,
                             "Mở VietSage",
                             ButtonVariant::Primary,
-                            !self.busy.contains("web"),
+                            true,
                             Some(148.0),
                             38.0,
                         )
                         .clicked()
                         {
-                            self.run_action("web");
+                            self.open_vietsage_portal();
                         }
                     });
                 });
@@ -1912,7 +2318,9 @@ impl eframe::App for StationApp {
                     .inner_margin(Margin::symmetric(16.0, 14.0)),
             )
             .show(ctx, |ui| {
-                if !self.paired {
+                if self.active_tab == StationTab::Account {
+                    self.show_account_tab(ui);
+                } else if !self.paired {
                     self.show_connection_gate(ui);
                 } else if !self.can_use_scanner && !self.can_use_camera {
                     self.show_no_features_panel(ui);
@@ -1923,6 +2331,7 @@ impl eframe::App for StationApp {
                             self.show_camera_connection_bar(ui);
                             self.camera_panel().show(ctx, ui);
                         }
+                        StationTab::Account => self.show_account_tab(ui),
                     }
                 }
             });
@@ -2000,10 +2409,16 @@ fn build_tray_menu(state: TrayMenuState) -> TrayMenuBuild {
     );
     let item_open = MenuItem::new("Mở VietSage Trạm lễ tân", true, None);
     let id_open = item_open.id().clone();
+    let item_open_portal = MenuItem::new("Mở VietSage", true, None);
+    let id_open_portal = item_open_portal.id().clone();
+    let item_tab_account = MenuItem::new("Tab Tài khoản", true, None);
+    let id_tab_account = item_tab_account.id().clone();
 
     let _ = menu.append(&item_header);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_open);
+    let _ = menu.append(&item_open_portal);
+    let _ = menu.append(&item_tab_account);
 
     let mut id_tab_scanner = None;
     let mut id_tab_camera = None;
@@ -2069,8 +2484,10 @@ fn build_tray_menu(state: TrayMenuState) -> TrayMenuBuild {
         menu,
         ids: TrayMenuIds {
             id_open,
+            id_open_portal,
             id_tab_scanner,
             id_tab_camera,
+            id_tab_account,
             id_check_hn212,
             id_startup,
             id_disconnect,

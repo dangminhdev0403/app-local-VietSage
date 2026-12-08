@@ -22,6 +22,7 @@ use vietsage_station::scanner::local_storage::get_appdata_dir;
 use vietsage_station::scanner::receiver_server::{is_port_in_use, ScannerRuntime, LISTEN_PORT};
 use vietsage_station::scanner::workstation_client::is_local_dev_mode;
 use vietsage_station::ui::station_window::{StationApp, UiCommand, WindowWakeHandle};
+use vietsage_station::ui::web_portal::run_web_portal_cli;
 use vietsage_station::updater::{
     run_apply_update_cli, spawn_updater_helper, PendingUpdateLaunch,
 };
@@ -108,6 +109,11 @@ fn main() {
 
     if args.iter().any(|a| a == "--apply-update") {
         let code = run_apply_update_cli(&args);
+        std::process::exit(code);
+    }
+
+    if args.iter().any(|a| a == "--web-portal") {
+        let code = run_web_portal_cli(&args);
         std::process::exit(code);
     }
 
@@ -233,15 +239,19 @@ fn main() {
         window_title,
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(StationApp::new(
+            let station = StationApp::new(
                 cc,
-                scanner_ui,
+                Arc::clone(&scanner_ui),
                 camera_settings_path,
                 is_silent,
                 ui_cmd_rx,
                 pending_update_ui,
-                wake_ui,
-            )))
+                Arc::clone(&wake_ui),
+            );
+            scanner_ui.start_service_alerts(move |title, message, urgent| {
+                wake_ui.notify_service_alert(title, message, urgent)
+            });
+            Ok(Box::new(station))
         }),
     );
 

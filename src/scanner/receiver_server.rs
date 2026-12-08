@@ -49,6 +49,7 @@ use crate::scanner::security_push_server::{
     SecurityPushServer, DEFAULT_PUSH_HOST, DEFAULT_PUSH_PORT,
 };
 use crate::scanner::security_push_store::SecurityPushStore;
+use crate::scanner::service_alerts::{CURSOR_FILE, ServiceAlertFeed};
 use crate::scanner::workstation_client::{
     is_local_dev_host, is_local_dev_mode, request_json, WorkstationAgent,
     WorkstationCredentialStore, WorkstationEnrollment, FEATURE_CAMERA_INTEGRATION, FEATURE_CCCD_SCANNER,
@@ -764,6 +765,7 @@ impl ScannerRuntime {
 
     fn clear_workstation_data(&self) {
         *lock_unpoisoned(&self.workstation_features) = None;
+        let _ = fs::remove_file(self.runtime_dir.join(CURSOR_FILE));
         let _ = self.camera_outbox.clear_all_pending();
         self.camera_inventory.reset();
         self.photo_context_store.clear();
@@ -886,6 +888,60 @@ impl ScannerRuntime {
                 }
             });
         }
+    }
+
+    pub fn start_service_alerts(
+        self: &Arc<Self>,
+        notify: impl Fn(&str, &str, bool) -> bool + Send + 'static,
+    ) {
+        let runtime = Arc::clone(self);
+        thread::spawn(move || {
+            let mut feed = ServiceAlertFeed::new(&runtime.runtime_dir);
+            while !runtime.stop_flag.load(Ordering::Acquire) {
+                let delay = runtime.poll_service_alerts(&mut feed, &notify);
+                thread::sleep(delay);
+            }
+        });
+    }
+
+    fn poll_service_alerts(
+        &self,
+        feed: &mut ServiceAlertFeed,
+        notify: &impl Fn(&str, &str, bool) -> bool,
+    ) -> Duration {
+        let interval = Duration::from_secs(3);
+        let Some((base_url, token)) = self.service_alert_connection() else {
+            return interval;
+        };
+        let scope = ServiceAlertFeed::scope(&base_url, &token);
+        let Ok(batch) = feed.poll(&base_url, &token, &scope) else {
+            return Duration::from_secs(15);
+        };
+
+        // Disconnect and rebind use the same lock. Never dispatch the old hotel's
+        // notification after an in-flight request completes across a transition.
+        let _transition = lock_unpoisoned(&self.workstation_transition);
+        if self.stop_flag.load(Ordering::Acquire)
+            || self.service_alert_connection().as_ref() != Some(&(base_url, token))
+        {
+            return interval;
+        }
+        if let Some((title, message, urgent)) = batch.notice()
+            && !notify(&title, &message, urgent)
+        {
+            return interval;
+        }
+        feed.accept(scope, batch);
+        interval
+    }
+
+    fn service_alert_connection(&self) -> Option<(String, String)> {
+        let enrollment = self.active_workstation_enrollment()?;
+        let base_url = enrollment
+            .base_url
+            .and_then(|url| self.settings.validate_stored_url(&url).ok())
+            .unwrap_or_else(|| self.base_url.clone());
+        Some((base_url, enrollment.token?))
     }
 
     pub fn stop(&self) {

@@ -3,6 +3,7 @@
 use std::env;
 use std::fmt;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -408,6 +409,16 @@ pub fn request_json(
         .redirect(Policy::none())
         .timeout(Duration::from_secs_f64(timeout_secs.max(0.5)))
         .user_agent("VietSage-Biometric-Workstation/1.0");
+
+    if is_local_dev_mode()
+        && is_local_dev_host(host)
+        && !matches!(host, "127.0.0.1" | "::1" | "[::1]")
+    {
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+        builder = builder.resolve(host, SocketAddr::from(([127, 0, 0, 1], port)));
+    }
 
     if parsed.scheme() == "https" {
         if let Some(ca_path) = resolve_ca_file(host) {

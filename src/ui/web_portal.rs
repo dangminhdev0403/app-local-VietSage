@@ -182,6 +182,7 @@ fn build_autofill_script(creds: Option<&WebAccountCredentials>) -> String {
     }}
     attachSubmitCapture();
     if (!EMAIL && !PASS) return;
+    if ((window.location.search || '').includes('reauth=1')) return;
     if (filledForUrl === window.location.href) return;
     const emailEl = document.querySelector('input[name="email"], input[type="email"]');
     const passEl = document.querySelector('input[name="password"], input[type="password"]');

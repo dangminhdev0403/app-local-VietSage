@@ -65,16 +65,36 @@ pub struct WindowWakeHandle {
 impl WindowWakeHandle {
     #[must_use]
     pub fn notify_service_alert(&self, title: &str, message: &str, urgent: bool) -> bool {
-        #[cfg(windows)]
+        let shown = {
+            #[cfg(windows)]
+            {
+                let hwnd = self.hwnd.load(Ordering::Acquire);
+                hwnd != 0 && super::windows_service_alert::notify(hwnd, title, message, urgent)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (title, message, urgent);
+                false
+            }
+        };
+        if shown
+            && let Some(ctx) = self
+                .egui_ctx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .cloned()
         {
-            let hwnd = self.hwnd.load(Ordering::Acquire);
-            hwnd != 0 && super::windows_service_alert::notify(hwnd, title, message, urgent)
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                if urgent {
+                    egui::UserAttentionType::Critical
+                } else {
+                    egui::UserAttentionType::Informational
+                },
+            ));
+            ctx.request_repaint();
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (title, message, urgent);
-            false
-        }
+        shown
     }
 
     pub fn bind(&self, ctx: &egui::Context, local_dev: bool) {
@@ -1486,8 +1506,8 @@ impl StationApp {
                             if !has_detected_device {
                                 notice_banner(
                                     ui,
-                                    StatusTone::Warning,
-                                    "Chưa phát hiện thiết bị. Hãy cắm đầu đọc CCCD HN-212 (hoặc cấu hình Camera) để app tự nhận diện trước khi ghép trạm.",
+                                    StatusTone::Neutral,
+                                    "Chưa phát hiện đầu đọc hoặc Camera. Bạn vẫn có thể ghép trạm trước, khi cắm thiết bị sau app sẽ tự nhận diện.",
                                     false,
                                 );
                             }
@@ -1504,7 +1524,7 @@ impl StationApp {
                                 ui,
                                 label,
                                 ButtonVariant::Primary,
-                                has_detected_device && !busy && !self.pending_revocation,
+                                !busy && !self.pending_revocation,
                                 Some(inner_w),
                                 40.0,
                             )
